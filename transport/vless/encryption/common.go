@@ -10,6 +10,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/pool"
@@ -17,6 +18,8 @@ import (
 	"github.com/metacubex/blake3"
 	"github.com/metacubex/randv2"
 	"golang.org/x/crypto/chacha20poly1305"
+
+	"zte/zx279133sec"
 )
 
 type CommonConn struct {
@@ -30,6 +33,8 @@ type CommonConn struct {
 	PeerPadding []byte
 	rawInput    bytes.Buffer // PeerInBytes
 	input       bytes.Reader // PeerCache
+	closeMu     sync.Mutex
+	closed      bool
 }
 
 func NewCommonConn(conn net.Conn, useAES bool) *CommonConn {
@@ -37,6 +42,29 @@ func NewCommonConn(conn net.Conn, useAES bool) *CommonConn {
 		Conn:   conn,
 		UseAES: useAES,
 	}
+}
+
+func (c *CommonConn) closeAEADs() {
+	c.closeMu.Lock()
+	c.closed = true
+	tx, rx := c.AEAD, c.PeerAEAD
+	c.AEAD, c.PeerAEAD = nil, nil
+	c.closeMu.Unlock()
+	if tx != nil {
+		tx.Close()
+	}
+	if rx != nil {
+		rx.Close()
+	}
+}
+
+func (c *CommonConn) Close() error {
+	var err error
+	if c.Conn != nil {
+		err = c.Conn.Close()
+	}
+	c.closeAEADs()
+	return err
 }
 
 func (c *CommonConn) Write(b []byte) (int, error) {
@@ -59,7 +87,19 @@ func (c *CommonConn) Write(b []byte) (int, error) {
 		}
 		c.AEAD.Seal(headerAndData[:5], nil, b, headerAndData[:5])
 		if max {
-			c.AEAD = NewAEAD(headerAndData, c.UnitedKey, c.UseAES)
+			nextAEAD := NewAEAD(headerAndData, c.UnitedKey, c.UseAES)
+			c.closeMu.Lock()
+			if c.closed {
+				c.closeMu.Unlock()
+				nextAEAD.Close()
+				return 0, net.ErrClosed
+			}
+			oldAEAD := c.AEAD
+			c.AEAD = nextAEAD
+			c.closeMu.Unlock()
+			if oldAEAD != nil {
+				oldAEAD.Close()
+			}
 		}
 		if c.PreWrite != nil {
 			headerAndData = append(c.PreWrite, headerAndData...)
@@ -81,7 +121,15 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 		if _, err := io.ReadFull(c.Conn, serverRandom); err != nil {
 			return 0, err
 		}
-		c.PeerAEAD = NewAEAD(serverRandom, c.UnitedKey, c.UseAES)
+		peerAEAD := NewAEAD(serverRandom, c.UnitedKey, c.UseAES)
+		c.closeMu.Lock()
+		if c.closed {
+			c.closeMu.Unlock()
+			peerAEAD.Close()
+			return 0, net.ErrClosed
+		}
+		c.PeerAEAD = peerAEAD
+		c.closeMu.Unlock()
 		if xorConn, ok := c.Conn.(*XorConn); ok {
 			xorConn.PeerCTR = NewCTR(c.UnitedKey, serverRandom)
 		}
@@ -132,7 +180,18 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 	}
 	_, err = c.PeerAEAD.Open(dst[:0], nil, peerData, peerHeader[:])
 	if newAEAD != nil {
+		c.closeMu.Lock()
+		if c.closed {
+			c.closeMu.Unlock()
+			newAEAD.Close()
+			return 0, net.ErrClosed
+		}
+		oldAEAD := c.PeerAEAD
 		c.PeerAEAD = newAEAD
+		c.closeMu.Unlock()
+		if oldAEAD != nil {
+			oldAEAD.Close()
+		}
 	}
 	if err != nil {
 		return 0, err
@@ -154,12 +213,30 @@ func NewAEAD(ctx, key []byte, useAES bool) *AEAD {
 	blake3.DeriveKey(k, string(ctx), key)
 	var aead cipher.AEAD
 	if useAES {
+		aead, _ = zx279133sec.FastNewAESGCM(k)
+	} else {
+		aead, _ = chacha20poly1305.New(k)
+	}
+	return &AEAD{AEAD: aead}
+}
+
+func newSoftwareAEAD(ctx, key []byte, useAES bool) *AEAD {
+	k := make([]byte, 32)
+	blake3.DeriveKey(k, string(ctx), key)
+	var aead cipher.AEAD
+	if useAES {
 		block, _ := aes.NewCipher(k)
 		aead, _ = cipher.NewGCM(block)
 	} else {
 		aead, _ = chacha20poly1305.New(k)
 	}
 	return &AEAD{AEAD: aead}
+}
+
+func (a *AEAD) Close() {
+	if a != nil {
+		zx279133sec.CloseAEAD(a.AEAD)
+	}
 }
 
 func (a *AEAD) Seal(dst, nonce, plaintext, additionalData []byte) []byte {

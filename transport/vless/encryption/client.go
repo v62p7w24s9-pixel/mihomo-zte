@@ -14,6 +14,8 @@ import (
 	"github.com/metacubex/blake3"
 	"github.com/metacubex/cpu"
 	"github.com/metacubex/mlkem"
+
+	"zte/zx279133sec"
 )
 
 var (
@@ -77,7 +79,13 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 	if i.NfsPKeys == nil {
 		return nil, errors.New("uninitialized")
 	}
-	c := NewCommonConn(conn, HasAESGCMHardwareSupport)
+	c := NewCommonConn(conn, HasAESGCMHardwareSupport || zx279133sec.HardwareAESPreferred())
+	handshakeOK := false
+	defer func() {
+		if !handshakeOK {
+			c.closeAEADs()
+		}
+	}()
 
 	ivAndRealysLength := 16 + i.RelaysLength
 	pfsKeyExchangeLength := 18 + 1184 + 32 + 16
@@ -119,7 +127,7 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 		lastCTR.XORKeyStream(relays[index:], i.Hash32s[j+1][:])
 		relays = relays[index+32:]
 	}
-	nfsAEAD := NewAEAD(iv, nfsKey, c.UseAES)
+	nfsAEAD := newSoftwareAEAD(iv, nfsKey, c.UseAES)
 
 	if i.Seconds > 0 {
 		i.RWLock.RLock()
@@ -134,6 +142,7 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 			if i.XorMode == 2 {
 				c.Conn = NewXorConn(conn, NewCTR(c.UnitedKey, iv), nil, len(c.PreWrite), 16)
 			}
+			handshakeOK = true
 			return c, nil
 		}
 		i.RWLock.RUnlock()
@@ -217,5 +226,6 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 	if i.XorMode == 2 {
 		c.Conn = NewXorConn(conn, NewCTR(c.UnitedKey, iv), NewCTR(c.UnitedKey, encryptedTicket[:16]), 0, length)
 	}
+	handshakeOK = true
 	return c, nil
 }

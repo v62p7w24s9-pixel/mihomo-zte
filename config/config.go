@@ -279,10 +279,10 @@ type RawTun struct {
 	AutoRoute           bool       `yaml:"auto-route" json:"auto-route"`
 	AutoDetectInterface bool       `yaml:"auto-detect-interface" json:"auto-detect-interface"`
 
-	MTU        uint32 `yaml:"mtu" json:"mtu,omitempty"`
-	GSO        bool   `yaml:"gso" json:"gso,omitempty"`
-	GSOMaxSize uint32 `yaml:"gso-max-size" json:"gso-max-size,omitempty"`
-	//Inet4Address           []netip.Prefix `yaml:"inet4-address" json:"inet4-address,omitempty"`
+	MTU                                   uint32         `yaml:"mtu" json:"mtu,omitempty"`
+	GSO                                   bool           `yaml:"gso" json:"gso,omitempty"`
+	GSOMaxSize                            uint32         `yaml:"gso-max-size" json:"gso-max-size,omitempty"`
+	Inet4Address                          []netip.Prefix `yaml:"inet4-address" json:"inet4-address,omitempty"`
 	Inet6Address                          []netip.Prefix `yaml:"inet6-address" json:"inet6-address,omitempty"`
 	IPRoute2TableIndex                    int            `yaml:"iproute2-table-index" json:"iproute2-table-index,omitempty"`
 	IPRoute2RuleIndex                     int            `yaml:"iproute2-rule-index" json:"iproute2-rule-index,omitempty"`
@@ -1685,11 +1685,25 @@ func parseIPV6(rawCfg *RawConfig) {
 }
 
 func parseTun(rawTun RawTun, dns *DNS, general *General) error {
-	tunAddressPrefix := dns.FakeIPRange
-	if !tunAddressPrefix.IsValid() {
-		tunAddressPrefix = netip.MustParsePrefix("198.18.0.1/16")
+	var inet4Address []netip.Prefix
+	if len(rawTun.Inet4Address) > 0 {
+		inet4Address = rawTun.Inet4Address
+	} else {
+		tunAddressPrefix := dns.FakeIPRange
+		if !tunAddressPrefix.IsValid() {
+			tunAddressPrefix = netip.MustParsePrefix("198.18.0.1/16")
+		}
+		addr := tunAddressPrefix.Addr()
+		if addr.Is4() && addr.As4()[3] == 0 {
+			addr = addr.Next()
+		}
+		inet4Address = []netip.Prefix{netip.PrefixFrom(addr, 30)}
 	}
-	tunAddressPrefix = netip.PrefixFrom(tunAddressPrefix.Addr(), 30)
+
+	inet6Address := rawTun.Inet6Address
+	if general.IPv6 && len(inet6Address) == 0 {
+		inet6Address = []netip.Prefix{netip.MustParsePrefix("fdfe:dcba:9876::1/126")}
+	}
 
 	general.Tun = LC.Tun{
 		Enable:              rawTun.Enable,
@@ -1703,8 +1717,8 @@ func parseTun(rawTun RawTun, dns *DNS, general *General) error {
 		MTU:                                   rawTun.MTU,
 		GSO:                                   rawTun.GSO,
 		GSOMaxSize:                            rawTun.GSOMaxSize,
-		Inet4Address:                          []netip.Prefix{tunAddressPrefix},
-		Inet6Address:                          rawTun.Inet6Address,
+		Inet4Address:                          inet4Address,
+		Inet6Address:                          inet6Address,
 		IPRoute2TableIndex:                    rawTun.IPRoute2TableIndex,
 		IPRoute2RuleIndex:                     rawTun.IPRoute2RuleIndex,
 		AutoRedirect:                          rawTun.AutoRedirect,

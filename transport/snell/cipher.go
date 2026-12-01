@@ -1,13 +1,14 @@
 package snell
 
 import (
-	"crypto/aes"
 	"crypto/cipher"
 
 	"github.com/metacubex/mihomo/transport/shadowsocks/shadowaead"
 
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/chacha20poly1305"
+
+	"zte/zx279133sec"
 )
 
 type snellCipher struct {
@@ -32,11 +33,7 @@ func snellKDF(psk, salt []byte, keySize int) []byte {
 }
 
 func aesGCM(key []byte) (cipher.AEAD, error) {
-	blk, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCM(blk)
+	return zx279133sec.FastNewAESGCM(key)
 }
 
 func NewAES128GCM(psk []byte) shadowaead.Cipher {

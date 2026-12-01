@@ -1,0 +1,230 @@
+name: Build & Release (Linux ARM64 ZXSEC)
+
+on:
+  push:
+    branches:
+      - Meta
+      - main
+      - master
+    tags:
+      - "v*"
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - ".github/ISSUE_TEMPLATE/**"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.19.34-zxsec.1). Leave empty to build artifact only."
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark release as pre-release (alpha channel)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: "1.26"
+  GOTOOLCHAIN: local
+
+jobs:
+  test:
+    name: Vet & Race Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Verify Go version
+        run: go version
+
+      - name: Test vendored ZXSEC SDK
+        working-directory: third_party/go-zx279133-sec
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Vet modified packages
+        run: |
+          go vet \
+            ./hub \
+            ./hub/route \
+            ./component/ca \
+            ./transport/jls \
+            ./transport/openvpn \
+            ./transport/shadowsocks/shadowstream \
+            ./transport/snell \
+            ./transport/sudoku/... \
+            ./transport/tlsmirror \
+            ./transport/vless/encryption \
+            ./transport/vless/vision
+
+      - name: Run ZXSEC & transport race tests
+        run: |
+          go test -race -count=1 -run 'TestZXSec' ./hub ./hub/route
+          go test -race -count=1 \
+            ./component/ca \
+            ./transport/vless/encryption \
+            ./transport/snell \
+            ./transport/openvpn \
+            ./transport/sudoku/... \
+            ./transport/tlsmirror
+
+  build-and-release:
+    name: Build Linux ARM64 & Publish Release
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Resolve version & release mode
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          BUILD_TIME="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          PUBLISH_RELEASE="false"
+          PRERELEASE="false"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+            PUBLISH_RELEASE="true"
+            if [[ "${VERSION}" == *"-alpha"* || "${VERSION}" == *"-beta"* || "${VERSION}" == *"-rc"* ]]; then
+              PRERELEASE="true"
+            fi
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            VERSION="${INPUT_TAG}"
+            PUBLISH_RELEASE="true"
+            if [[ "${INPUT_PRERELEASE}" == "true" ]]; then
+              PRERELEASE="true"
+            fi
+          else
+            BASE_TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo 'v1.19.34')"
+            SHORT_SHA="$(git rev-parse --short HEAD)"
+            VERSION="${BASE_TAG}-zxsec-${SHORT_SHA}"
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "build_time=${BUILD_TIME}"
+            echo "publish_release=${PUBLISH_RELEASE}"
+            echo "prerelease=${PRERELEASE}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Resolved version=${VERSION}, publish_release=${PUBLISH_RELEASE}, prerelease=${PRERELEASE}"
+
+      - name: Build static Linux ARM64 binary
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_TIME: ${{ steps.meta.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          RAW_BIN="dist/mihomo-linux-arm64-${VERSION}"
+          GZ_BIN="${RAW_BIN}.gz"
+
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+            -trimpath \
+            -tags "with_gvisor" \
+            -ldflags "-s -w -buildid= -X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILD_TIME}'" \
+            -o "${RAW_BIN}" \
+            .
+
+          FILE_INFO="$(file "${RAW_BIN}")"
+          echo "Artifact: ${FILE_INFO}"
+          case "${FILE_INFO}" in
+            *"ELF 64-bit LSB executable"*"ARM aarch64"*"statically linked"*) ;;
+            *)
+              echo "ERROR: output binary is not a statically linked Linux ARM64 ELF" >&2
+              exit 1
+              ;;
+          esac
+
+          if ! grep -aFq "${VERSION}" "${RAW_BIN}"; then
+            echo "ERROR: version string '${VERSION}' not found in compiled binary" >&2
+            exit 1
+          fi
+
+          gzip -9 -n -c "${RAW_BIN}" > "${GZ_BIN}"
+          (
+            cd dist
+            sha256sum "mihomo-linux-arm64-${VERSION}.gz" "mihomo-linux-arm64-${VERSION}" > SHA256SUMS
+          )
+          cat dist/SHA256SUMS
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mihomo-linux-arm64-${{ steps.meta.outputs.version }}
+          path: |
+            dist/mihomo-linux-arm64-*.gz
+            dist/SHA256SUMS
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: ${{ steps.meta.outputs.publish_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_TIME: ${{ steps.meta.outputs.build_time }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          GZ_FILE="dist/mihomo-linux-arm64-${VERSION}.gz"
+          SUMS_FILE="dist/SHA256SUMS"
+          NOTES_FILE="dist/RELEASE_NOTES.md"
+
+          {
+            echo "## Mihomo Linux ARM64 (ZX279133 BTTL SEC Hardware Offload)"
+            echo ""
+            echo "- **Version**: \`${VERSION}\`"
+            echo "- **Build Time**: \`${BUILD_TIME}\`"
+            echo "- **Target**: \`linux/arm64\` (static, \`with_gvisor\`)"
+            echo "- **Hardware Acceleration**: ZTE ZX279133/ZX279132 BTTL SEC full-algorithm offload (\`AES-128/192/256-GCM\`, \`AES-128-CCM\`, \`AES-CTR\`, \`AES-CBC\`, \`HMAC-SHA256\`), TLS 1.3 \`KeyUpdate\` re-upgrade, VLESS Vision direct release, AES cipher priority on non-FEAT_AES ARM64, and \`/zxsec\` telemetry API."
+            echo ""
+            echo "### SHA256SUMS"
+            echo '```'
+            cat "${SUMS_FILE}"
+            echo '```'
+          } > "${NOTES_FILE}"
+
+          if gh release view "${VERSION}" >/dev/null 2>&1; then
+            gh release upload "${VERSION}" "${GZ_FILE}" "${SUMS_FILE}" --clobber
+            gh release edit "${VERSION}" --notes-file "${NOTES_FILE}"
+          else
+            FLAGS=(--title "${VERSION}" --notes-file "${NOTES_FILE}")
+            if [[ "${PRERELEASE}" == "true" ]]; then
+              FLAGS+=(--prerelease)
+            else
+              FLAGS+=(--latest)
+            fi
+            if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+              FLAGS+=(--target "${GITHUB_SHA}")
+            fi
+            gh release create "${VERSION}" "${GZ_FILE}" "${SUMS_FILE}" "${FLAGS[@]}"
+          fi

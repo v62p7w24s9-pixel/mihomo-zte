@@ -22,6 +22,8 @@ import (
 	"github.com/metacubex/sing/common/bufio"
 	M "github.com/metacubex/sing/common/metadata"
 	"github.com/metacubex/sing/common/uot"
+
+	"zte/zx279133sec"
 )
 
 type ShadowSocks struct {
@@ -307,6 +309,7 @@ func NewShadowSocks(option ShadowSocksOption) (*ShadowSocks, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ss %s cipher: %s initialize error: %w", addr, option.Cipher, err)
 	}
+	method = zx279133sec.WrapSSMethod(option.Cipher, option.Password, ntp.Now, method)
 
 	var v2rayOption *v2rayObfs.Option
 	var gostOption *gost.Option

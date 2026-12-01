@@ -6,6 +6,8 @@ import (
 	"crypto/md5"
 	"crypto/rc4"
 	"strconv"
+
+	"zte/zx279133sec"
 )
 
 // Cipher generates a pair of stream ciphers for encryption and decryption.
@@ -22,18 +24,28 @@ func (e KeySizeError) Error() string {
 }
 
 // CTR mode
-type ctrStream struct{ cipher.Block }
+type ctrStream struct {
+	cipher.Block
+	key []byte
+}
 
 func (b *ctrStream) IVSize() int                       { return b.BlockSize() }
 func (b *ctrStream) Decrypter(iv []byte) cipher.Stream { return b.Encrypter(iv) }
-func (b *ctrStream) Encrypter(iv []byte) cipher.Stream { return cipher.NewCTR(b.Block, iv) }
+func (b *ctrStream) Encrypter(iv []byte) cipher.Stream {
+	if s, err := zx279133sec.FastNewAESCTR(b.key, iv); err == nil && s != nil {
+		return s
+	}
+	return cipher.NewCTR(b.Block, iv)
+}
 
 func AESCTR(key []byte) (Cipher, error) {
 	blk, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
 	}
-	return &ctrStream{blk}, nil
+	keyCopy := make([]byte, len(key))
+	copy(keyCopy, key)
+	return &ctrStream{Block: blk, key: keyCopy}, nil
 }
 
 // CFB mode

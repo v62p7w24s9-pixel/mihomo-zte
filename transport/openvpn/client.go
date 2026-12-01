@@ -603,7 +603,11 @@ func (c *Client) signalDataChangedLocked() {
 // (deferred)").
 func (c *Client) installDataChannel(newData *DataChannel) {
 	c.dataLock.Lock()
+	var evicted []*DataChannel
 	old := c.data
+	if c.retiring != nil && c.retiring != old && c.retiring != newData {
+		evicted = append(evicted, c.retiring)
+	}
 	c.retiring = old
 	c.data = newData
 	// Outbound keeps the previous epoch whenever one exists (OpenVPN
@@ -652,13 +656,19 @@ func (c *Client) installDataChannel(newData *DataChannel) {
 	}
 	c.pendingRetiringExpiry = time.Time{}
 	// Keep at most the current and previous epoch.
-	for id := range c.dataByKey {
+	for id, dc := range c.dataByKey {
 		if id != newData.keyID && (old == nil || id != old.keyID) {
+			if dc != nil && dc != newData && dc != old {
+				evicted = append(evicted, dc)
+			}
 			delete(c.dataByKey, id)
 		}
 	}
 	c.signalDataChangedLocked()
 	c.dataLock.Unlock()
+	for _, dc := range evicted {
+		_ = dc.Close()
+	}
 }
 
 func (c *Client) captureAuthToken(push *PushReply) {
@@ -1138,10 +1148,37 @@ func (c *Client) Close() error {
 	if c.cancel != nil {
 		c.cancel()
 	}
+	var err error
 	if c.mux != nil {
-		return c.mux.Close()
+		err = c.mux.Close()
 	}
-	return nil
+	c.dataLock.Lock()
+	seen := make(map[*DataChannel]struct{}, len(c.dataByKey)+3)
+	var toClose []*DataChannel
+	addDC := func(dc *DataChannel) {
+		if dc == nil {
+			return
+		}
+		if _, ok := seen[dc]; !ok {
+			seen[dc] = struct{}{}
+			toClose = append(toClose, dc)
+		}
+	}
+	addDC(c.data)
+	addDC(c.outboundKey)
+	addDC(c.retiring)
+	for id, dc := range c.dataByKey {
+		addDC(dc)
+		delete(c.dataByKey, id)
+	}
+	c.data = nil
+	c.outboundKey = nil
+	c.retiring = nil
+	c.dataLock.Unlock()
+	for _, dc := range toClose {
+		_ = dc.Close()
+	}
+	return err
 }
 
 func (c *Client) waitServerReset(ctx context.Context) error {

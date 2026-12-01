@@ -13,6 +13,8 @@ import (
 	"github.com/metacubex/mihomo/ntp"
 
 	"github.com/metacubex/tls"
+
+	"zte/zx279133sec"
 )
 
 var globalCertPool *x509.CertPool
@@ -129,6 +131,27 @@ func GetTLSConfig(opt Option) (tlsConfig *tls.Config, err error) {
 		}
 		tlsConfig.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			return certLoader()
+		}
+	}
+	if len(tlsConfig.CipherSuites) == 0 && zx279133sec.HardwareAESPreferred() {
+		// Cortex-A53 lacks ARMv8 Crypto Extensions (FEAT_AES), so Go's default TLS 1.2
+		// order puts ChaCha20-Poly1305 ahead of AES-GCM. When BTTL SEC hardware AES is
+		// active, prefer AES-GCM (and AES-CBC) first while keeping ChaCha20 as fallback.
+		tlsConfig.CipherSuites = []uint16{
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+			tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+			tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+			tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
+			tls.TLS_RSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_RSA_WITH_AES_128_CBC_SHA,
+			tls.TLS_RSA_WITH_AES_256_CBC_SHA,
 		}
 	}
 	return tlsConfig, nil

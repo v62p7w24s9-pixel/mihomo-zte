@@ -20,6 +20,8 @@ import (
 	"github.com/metacubex/http"
 	"github.com/metacubex/randv2"
 	utls "github.com/metacubex/utls"
+
+	"zte/zx279133sec"
 )
 
 const (
@@ -114,7 +116,7 @@ func newUTLSClient(ctx context.Context, conn net.Conn, config *ClientConfig) (ne
 		_ = uConn.Close()
 		return nil, true, ErrJLSAuthFailed
 	}
-	return uConn, true, nil
+	return zx279133sec.UpgradeTLSConn(uConn), true, nil
 }
 
 func jlsClientHTTPFallback(ctx context.Context, uConn net.Conn, serverName string, fingerprint utls.ClientHelloID) {

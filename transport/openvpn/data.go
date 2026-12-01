@@ -15,8 +15,11 @@ import (
 	"fmt"
 	"hash"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/crypto/chacha20poly1305"
+
+	"zte/zx279133sec"
 )
 
 const (
@@ -47,6 +50,8 @@ type DataChannel struct {
 
 	sendBlock   cipher.Block
 	recvBlock   cipher.Block
+	sendCBC     zx279133sec.CBCMode
+	recvCBC     zx279133sec.CBCMode
 	sendHMACKey []byte
 	recvHMACKey []byte
 	authHash    func() hash.Hash
@@ -79,6 +84,20 @@ type DataChannel struct {
 	randMu     sync.Mutex
 	randBuf    []byte
 	randOffset int
+
+	closed atomic.Bool
+}
+
+// Close deterministically releases any hardware SEC sessions held by this DataChannel.
+func (d *DataChannel) Close() error {
+	if d == nil || !d.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	zx279133sec.CloseAEAD(d.sendAEAD)
+	zx279133sec.CloseAEAD(d.recvAEAD)
+	zx279133sec.CloseBlockMode(d.sendCBC)
+	zx279133sec.CloseBlockMode(d.recvCBC)
+	return nil
 }
 
 func NewDataChannel(keys *KeyMaterial, cipherName, authName string, peerID uint32, keyID uint8) (*DataChannel, error) {
@@ -92,9 +111,12 @@ func NewDataChannel(keys *KeyMaterial, cipherName, authName string, peerID uint3
 		}
 		recv, err := newDataChannelAEAD(cipherName, keys.RecvCipherKey)
 		if err != nil {
+			zx279133sec.CloseAEAD(send)
 			return nil, fmt.Errorf("create recv cipher: %w", err)
 		}
 		if len(keys.SendHMACKey) < DataChannelIVSize-4 || len(keys.RecvHMACKey) < DataChannelIVSize-4 {
+			zx279133sec.CloseAEAD(send)
+			zx279133sec.CloseAEAD(recv)
 			return nil, errors.New("openvpn implicit IV keys are too short")
 		}
 		d := &DataChannel{
@@ -124,9 +146,14 @@ func NewDataChannel(keys *KeyMaterial, cipherName, authName string, peerID uint3
 	if len(keys.SendHMACKey) < authSize || len(keys.RecvHMACKey) < authSize {
 		return nil, errors.New("openvpn HMAC keys are too short")
 	}
+	var zeroIV [DataChannelCBCIVSize]byte
+	sendCBC, _ := zx279133sec.FastNewAESCBCEncrypter(keys.SendCipherKey, zeroIV[:])
+	recvCBC, _ := zx279133sec.FastNewAESCBCDecrypter(keys.RecvCipherKey, zeroIV[:])
 	d := &DataChannel{
 		sendBlock:   send,
 		recvBlock:   recv,
+		sendCBC:     sendCBC,
+		recvCBC:     recvCBC,
 		sendHMACKey: append([]byte(nil), keys.SendHMACKey[:authSize]...),
 		recvHMACKey: append([]byte(nil), keys.RecvHMACKey[:authSize]...),
 		authHash:    authHash,
@@ -156,11 +183,7 @@ func isDataChannelAEAD(cipherName string) bool {
 func newDataChannelAEAD(cipherName string, key []byte) (cipher.AEAD, error) {
 	switch cipherName {
 	case CipherAES128GCM, CipherAES192GCM, CipherAES256GCM:
-		block, err := aes.NewCipher(key)
-		if err != nil {
-			return nil, err
-		}
-		return cipher.NewGCMWithTagSize(block, DataChannelTagSize)
+		return zx279133sec.FastNewAESGCM(key)
 	case CipherChaCha20Poly1305:
 		return chacha20poly1305.New(key)
 	default:
@@ -252,7 +275,11 @@ func (d *DataChannel) encryptCBC(packet []byte, packetID uint32) ([]byte, error)
 	for i := plainLen; i < len(ciphertext); i++ {
 		ciphertext[i] = byte(padding)
 	}
-	cipher.NewCBCEncrypter(d.sendBlock, iv).CryptBlocks(ciphertext, ciphertext)
+	if sc, ok := d.sendCBC.(zx279133sec.StatelessCBC); ok {
+		sc.CryptWithIV(ciphertext, ciphertext, iv)
+	} else {
+		cipher.NewCBCEncrypter(d.sendBlock, iv).CryptBlocks(ciphertext, ciphertext)
+	}
 	d.hmacCopy(&d.sendMACPool, authenticated, out[len(header):])
 	return out, nil
 }
@@ -321,7 +348,11 @@ func (d *DataChannel) decryptCBC(packet []byte, headerSize int) ([]byte, error) 
 	if len(ciphertext) == 0 || len(ciphertext)%blockSize != 0 {
 		return nil, errors.New("invalid openvpn CBC ciphertext length")
 	}
-	cipher.NewCBCDecrypter(d.recvBlock, iv).CryptBlocks(ciphertext, ciphertext)
+	if sc, ok := d.recvCBC.(zx279133sec.StatelessCBC); ok {
+		sc.CryptWithIV(ciphertext, ciphertext, iv)
+	} else {
+		cipher.NewCBCDecrypter(d.recvBlock, iv).CryptBlocks(ciphertext, ciphertext)
+	}
 	plain, err := pkcs7Unpad(ciphertext, blockSize)
 	if err != nil {
 		return nil, err

@@ -40,6 +40,8 @@ import (
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp/ntp"
 	"github.com/metacubex/mihomo/tunnel"
+
+	"zte/zx279133sec"
 )
 
 var mux sync.Mutex
@@ -106,6 +108,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
 	updateListeners(cfg.General, cfg.Listeners, force)
 	updateTun(cfg.General) // tun should not care "force"
+	zx279133sec.NotifyApplyConfig(cfg.General.Tun.Enable, cfg.General.Tun.Device)
 	updateIPTables(cfg)
 	updateTunnels(cfg.Tunnels)
 

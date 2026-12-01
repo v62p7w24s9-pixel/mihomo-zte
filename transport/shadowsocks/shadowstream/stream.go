@@ -5,6 +5,9 @@ import (
 	"crypto/rand"
 	"io"
 	"net"
+	"sync"
+
+	"zte/zx279133sec"
 )
 
 const bufSize = 2048
@@ -98,10 +101,31 @@ type Conn struct {
 	w       *Writer
 	readIV  []byte
 	writeIV []byte
+	closeMu sync.Mutex
+	closed  bool
 }
 
 // NewConn wraps a stream-oriented net.Conn with stream cipher encryption/decryption.
 func NewConn(c net.Conn, ciph Cipher) *Conn { return &Conn{Conn: c, Cipher: ciph} }
+
+func (c *Conn) Close() error {
+	err := c.Conn.Close()
+	c.closeMu.Lock()
+	var rStream, wStream cipher.Stream
+	if !c.closed {
+		c.closed = true
+		if c.r != nil {
+			rStream = c.r.Stream
+		}
+		if c.w != nil {
+			wStream = c.w.Stream
+		}
+	}
+	c.closeMu.Unlock()
+	zx279133sec.CloseStream(rStream)
+	zx279133sec.CloseStream(wStream)
+	return err
+}
 
 func (c *Conn) initReader() error {
 	if c.r == nil {
@@ -109,7 +133,15 @@ func (c *Conn) initReader() error {
 		if err != nil {
 			return err
 		}
-		c.r = NewReader(c.Conn, c.Decrypter(iv))
+		s := c.Decrypter(iv)
+		c.closeMu.Lock()
+		if c.closed {
+			c.closeMu.Unlock()
+			zx279133sec.CloseStream(s)
+			return net.ErrClosed
+		}
+		c.r = NewReader(c.Conn, s)
+		c.closeMu.Unlock()
 	}
 	return nil
 }
@@ -141,7 +173,15 @@ func (c *Conn) initWriter() error {
 		if _, err := c.Conn.Write(iv); err != nil {
 			return err
 		}
-		c.w = NewWriter(c.Conn, c.Encrypter(iv))
+		s := c.Encrypter(iv)
+		c.closeMu.Lock()
+		if c.closed {
+			c.closeMu.Unlock()
+			zx279133sec.CloseStream(s)
+			return net.ErrClosed
+		}
+		c.w = NewWriter(c.Conn, s)
+		c.closeMu.Unlock()
 	}
 	return nil
 }

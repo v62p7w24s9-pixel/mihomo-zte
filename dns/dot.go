@@ -15,6 +15,8 @@ import (
 
 	"github.com/metacubex/tls"
 	D "github.com/miekg/dns"
+
+	"zte/zx279133sec"
 )
 
 const maxOldDotConns = 8
@@ -140,7 +142,7 @@ func (t *dnsOverTLS) dialContext(ctx context.Context) (net.Conn, error) {
 		_ = conn.Close()
 		return nil, err
 	}
-	conn = tlsConn
+	conn = zx279133sec.UpgradeTLSConn(tlsConn)
 
 	return conn, nil
 }

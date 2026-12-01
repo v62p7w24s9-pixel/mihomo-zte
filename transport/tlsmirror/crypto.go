@@ -1,7 +1,6 @@
 package tlsmirror
 
 import (
-	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha256"
 	"errors"
@@ -9,6 +8,8 @@ import (
 
 	"golang.org/x/crypto/chacha20"
 	"golang.org/x/crypto/hkdf"
+
+	"zte/zx279133sec"
 )
 
 type xorNonceAEAD struct {
@@ -20,17 +21,20 @@ func newXORNonceAEAD(key, nonceMask []byte) (cipher.AEAD, error) {
 	if len(nonceMask) != 12 {
 		return nil, errors.New("tlsmirror: invalid nonce mask size")
 	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
+	aead, err := zx279133sec.FastNewAESGCM(key)
 	if err != nil {
 		return nil, err
 	}
 	ret := &xorNonceAEAD{aead: aead}
 	copy(ret.nonceMask[:], nonceMask)
 	return ret, nil
+}
+
+func (a *xorNonceAEAD) Close() error {
+	if a != nil {
+		zx279133sec.CloseAEAD(a.aead)
+	}
+	return nil
 }
 
 func (a *xorNonceAEAD) NonceSize() int {
@@ -162,6 +166,13 @@ func (e *encryptor) Overhead() int {
 	return e.aead.Overhead()
 }
 
+func (e *encryptor) Close() error {
+	if e != nil {
+		zx279133sec.CloseAEAD(e.aead)
+	}
+	return nil
+}
+
 type decryptor struct {
 	nonce     nonceGenerator
 	aead      cipher.AEAD
@@ -190,4 +201,11 @@ func (d *decryptor) Open(dst, src []byte) ([]byte, error) {
 
 func (d *decryptor) NonceSize() int {
 	return d.aead.NonceSize()
+}
+
+func (d *decryptor) Close() error {
+	if d != nil {
+		zx279133sec.CloseAEAD(d.aead)
+	}
+	return nil
 }

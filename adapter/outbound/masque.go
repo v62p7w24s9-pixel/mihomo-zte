@@ -29,6 +29,8 @@ import (
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/tls"
 	"golang.org/x/sync/semaphore"
+
+	"zte/zx279133sec"
 )
 
 type Masque struct {
@@ -198,7 +200,7 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 					_ = c.Close()
 					return nil, err
 				}
-				return tlsConn, nil
+				return zx279133sec.UpgradeTLSConn(tlsConn), nil
 			},
 			Protocols: protocols,
 			HTTP2: &http.HTTP2Config{

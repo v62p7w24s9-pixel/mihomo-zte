@@ -15,6 +15,8 @@ import (
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/tls"
+
+	"zte/zx279133sec"
 )
 
 type Http struct {
@@ -46,11 +48,10 @@ type HttpOption struct {
 func (h *Http) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (net.Conn, error) {
 	if h.tlsConfig != nil {
 		cc := tls.Client(c, h.tlsConfig)
-		err := cc.HandshakeContext(ctx)
-		c = cc
-		if err != nil {
+		if err := cc.HandshakeContext(ctx); err != nil {
 			return nil, fmt.Errorf("%s connect error: %w", h.addr, err)
 		}
+		c = zx279133sec.UpgradeTLSConn(cc)
 	}
 
 	// The proxy may send the target's first bytes right behind its response.

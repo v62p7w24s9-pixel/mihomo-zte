@@ -6,8 +6,11 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 
 	"github.com/metacubex/mihomo/common/pool"
+
+	"zte/zx279133sec"
 )
 
 const (
@@ -209,12 +212,30 @@ func increment(b []byte) {
 type Conn struct {
 	net.Conn
 	Cipher
-	r *Reader
-	w *Writer
+	r       *Reader
+	w       *Writer
+	closeMu sync.Mutex
+	closed  bool
 }
 
 // NewConn wraps a stream-oriented net.Conn with cipher.
 func NewConn(c net.Conn, ciph Cipher) *Conn { return &Conn{Conn: c, Cipher: ciph} }
+
+func (c *Conn) Close() error {
+	err := c.Conn.Close()
+	c.closeMu.Lock()
+	if !c.closed {
+		c.closed = true
+		if c.r != nil {
+			zx279133sec.CloseAEAD(c.r.AEAD)
+		}
+		if c.w != nil {
+			zx279133sec.CloseAEAD(c.w.AEAD)
+		}
+	}
+	c.closeMu.Unlock()
+	return err
+}
 
 func (c *Conn) initReader() error {
 	salt := make([]byte, c.SaltSize())
@@ -222,12 +243,25 @@ func (c *Conn) initReader() error {
 		return err
 	}
 
-	aead, err := c.Decrypter(salt)
+	var aead cipher.AEAD
+	var err error
+	if sc, ok := c.Cipher.(streamCipher); ok {
+		aead, err = sc.StreamDecrypter(salt)
+	} else {
+		aead, err = c.Decrypter(salt)
+	}
 	if err != nil {
 		return err
 	}
 
+	c.closeMu.Lock()
+	if c.closed {
+		c.closeMu.Unlock()
+		zx279133sec.CloseAEAD(aead)
+		return net.ErrClosed
+	}
 	c.r = NewReader(c.Conn, aead)
+	c.closeMu.Unlock()
 	return nil
 }
 
@@ -254,15 +288,29 @@ func (c *Conn) initWriter() error {
 	if _, err := rand.Read(salt); err != nil {
 		return err
 	}
-	aead, err := c.Encrypter(salt)
+	var aead cipher.AEAD
+	var err error
+	if sc, ok := c.Cipher.(streamCipher); ok {
+		aead, err = sc.StreamEncrypter(salt)
+	} else {
+		aead, err = c.Encrypter(salt)
+	}
 	if err != nil {
 		return err
 	}
 	_, err = c.Conn.Write(salt)
 	if err != nil {
+		zx279133sec.CloseAEAD(aead)
 		return err
 	}
+	c.closeMu.Lock()
+	if c.closed {
+		c.closeMu.Unlock()
+		zx279133sec.CloseAEAD(aead)
+		return net.ErrClosed
+	}
 	c.w = NewWriter(c.Conn, aead)
+	c.closeMu.Unlock()
 	return nil
 }
 

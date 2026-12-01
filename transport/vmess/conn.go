@@ -13,10 +13,13 @@ import (
 	"hash/fnv"
 	"io"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/randv2"
 	"golang.org/x/crypto/chacha20poly1305"
+
+	"zte/zx279133sec"
 )
 
 // Conn wrapper a net.Conn with vmess protocol
@@ -33,8 +36,20 @@ type Conn struct {
 	respV       byte
 	security    byte
 	isAead      bool
+	txAEAD      cipher.AEAD
+	rxAEAD      cipher.AEAD
+	closed      atomic.Bool
 
 	received bool
+}
+
+func (vc *Conn) Close() error {
+	err := vc.Conn.Close()
+	if vc.closed.CompareAndSwap(false, true) {
+		zx279133sec.CloseAEAD(vc.txAEAD)
+		zx279133sec.CloseAEAD(vc.rxAEAD)
+	}
+	return err
 }
 
 func (vc *Conn) Write(b []byte) (int, error) {
@@ -223,18 +238,25 @@ func newConn(conn net.Conn, id *ID, dst *DstAddr, security Security, isAead bool
 
 	var writer io.Writer
 	var reader io.Reader
+	var txAEAD, rxAEAD cipher.AEAD
 	switch security {
 	case SecurityNone:
 		reader = newChunkReader(conn)
 		writer = newChunkWriter(conn)
 	case SecurityAES128GCM:
-		block, _ := aes.NewCipher(reqBodyKey[:])
-		aead, _ := cipher.NewGCM(block)
-		writer = newAEADWriter(conn, aead, reqBodyIV[:])
+		var err error
+		txAEAD, err = zx279133sec.FastNewAESGCM(reqBodyKey[:])
+		if err != nil {
+			return nil, err
+		}
+		writer = newAEADWriter(conn, txAEAD, reqBodyIV[:])
 
-		block, _ = aes.NewCipher(respBodyKey[:])
-		aead, _ = cipher.NewGCM(block)
-		reader = newAEADReader(conn, aead, respBodyIV[:])
+		rxAEAD, err = zx279133sec.FastNewAESGCM(respBodyKey[:])
+		if err != nil {
+			zx279133sec.CloseAEAD(txAEAD)
+			return nil, err
+		}
+		reader = newAEADReader(conn, rxAEAD, respBodyIV[:])
 	case SecurityCHACHA20POLY1305:
 		key := make([]byte, 32)
 		t := md5.Sum(reqBodyKey[:])
@@ -265,8 +287,12 @@ func newConn(conn net.Conn, id *ID, dst *DstAddr, security Security, isAead bool
 		writer:      writer,
 		security:    security,
 		isAead:      isAead,
+		txAEAD:      txAEAD,
+		rxAEAD:      rxAEAD,
 	}
 	if err := c.sendRequest(); err != nil {
+		zx279133sec.CloseAEAD(txAEAD)
+		zx279133sec.CloseAEAD(rxAEAD)
 		return nil, err
 	}
 	return c, nil

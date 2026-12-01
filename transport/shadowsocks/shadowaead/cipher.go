@@ -11,6 +11,8 @@ import (
 	"gitlab.com/go-extension/aes-ccm"
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/hkdf"
+
+	"zte/zx279133sec"
 )
 
 type Cipher interface {
@@ -33,9 +35,15 @@ func hkdfSHA1(secret, salt, info, outkey []byte) {
 	}
 }
 
+type streamCipher interface {
+	StreamEncrypter(salt []byte) (cipher.AEAD, error)
+	StreamDecrypter(salt []byte) (cipher.AEAD, error)
+}
+
 type metaCipher struct {
-	psk      []byte
-	makeAEAD func(key []byte) (cipher.AEAD, error)
+	psk            []byte
+	makeAEAD       func(key []byte) (cipher.AEAD, error)
+	makeStreamAEAD func(key []byte) (cipher.AEAD, error)
 }
 
 func (a *metaCipher) KeySize() int { return len(a.psk) }
@@ -58,6 +66,24 @@ func (a *metaCipher) Decrypter(salt []byte) (cipher.AEAD, error) {
 	return a.makeAEAD(subkey)
 }
 
+func (a *metaCipher) StreamEncrypter(salt []byte) (cipher.AEAD, error) {
+	if a.makeStreamAEAD == nil {
+		return a.Encrypter(salt)
+	}
+	subkey := make([]byte, a.KeySize())
+	hkdfSHA1(a.psk, salt, []byte("ss-subkey"), subkey)
+	return a.makeStreamAEAD(subkey)
+}
+
+func (a *metaCipher) StreamDecrypter(salt []byte) (cipher.AEAD, error) {
+	if a.makeStreamAEAD == nil {
+		return a.Decrypter(salt)
+	}
+	subkey := make([]byte, a.KeySize())
+	hkdfSHA1(a.psk, salt, []byte("ss-subkey"), subkey)
+	return a.makeStreamAEAD(subkey)
+}
+
 func aesGCM(key []byte) (cipher.AEAD, error) {
 	blk, err := aes.NewCipher(key)
 	if err != nil {
@@ -74,7 +100,7 @@ func AESGCM(psk []byte) (Cipher, error) {
 	default:
 		return nil, aes.KeySizeError(l)
 	}
-	return &metaCipher{psk: psk, makeAEAD: aesGCM}, nil
+	return &metaCipher{psk: psk, makeAEAD: aesGCM, makeStreamAEAD: zx279133sec.FastNewAESGCM}, nil
 }
 
 func aesCCM(key []byte) (cipher.AEAD, error) {

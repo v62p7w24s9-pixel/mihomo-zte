@@ -27,6 +27,8 @@ import (
 	"github.com/metacubex/http"
 	"github.com/metacubex/randv2"
 	"github.com/metacubex/tls"
+
+	"zte/zx279133sec"
 )
 
 type websocketConn struct {
@@ -376,7 +378,7 @@ func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig,
 			if err != nil {
 				return nil, err
 			}
-			conn = tlsConn
+			conn = zx279133sec.UpgradeTLSConn(tlsConn)
 		} else {
 			err = c.ECHConfig.ClientHandle(ctx, config)
 			if err != nil {
@@ -387,7 +389,7 @@ func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig,
 			if err != nil {
 				return nil, err
 			}
-			conn = tlsConn
+			conn = zx279133sec.UpgradeTLSConn(tlsConn)
 		}
 	}
 

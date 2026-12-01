@@ -24,6 +24,8 @@ import (
 	"github.com/metacubex/tls"
 	D "github.com/miekg/dns"
 	"golang.org/x/exp/slices"
+
+	"zte/zx279133sec"
 )
 
 // Values to configure HTTP and HTTP/2 transport.
@@ -738,5 +740,6 @@ func (doh *dnsOverHTTPS) tlsDial(ctx context.Context, network string, config *tl
 		return nil, err
 	}
 
+	zx279133sec.UpgradeTLSConn(conn)
 	return conn, nil
 }

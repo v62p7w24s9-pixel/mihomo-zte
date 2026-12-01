@@ -14,6 +14,8 @@ import (
 	"github.com/metacubex/mihomo/log"
 
 	"github.com/gofrs/uuid/v5"
+
+	"zte/zx279133sec"
 )
 
 var (
@@ -171,6 +173,7 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
 			}
 			if vc.input == nil && vc.rawInput == nil {
 				vc.readProcess = false
+				zx279133sec.ReleaseTLSSession(vc.netConn, zx279133sec.KTLSRX)
 				vc.ExtendedReader = N.NewExtendedReader(vc.netConn)
 				log.Debugln("XTLS Vision direct read start")
 			}
@@ -228,6 +231,7 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 				return
 			}
 			if command == commandPaddingDirect {
+				zx279133sec.ReleaseTLSSession(vc.netConn, zx279133sec.KTLSTX)
 				vc.ExtendedWriter = N.NewExtendedWriter(vc.netConn)
 				log.Debugln("XTLS Vision direct write start")
 				//time.Sleep(5 * time.Millisecond)

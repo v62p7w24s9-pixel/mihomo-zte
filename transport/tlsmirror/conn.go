@@ -67,6 +67,9 @@ func newHiddenConn(ctx context.Context, mirror *mirrorConn, primaryKey []byte, i
 }
 
 func (c *Conn) ensureCryptoLocked(version [2]byte) error {
+	if c.ctx.Err() != nil {
+		return c.ctx.Err()
+	}
 	if c.encryptor != nil && c.decryptor != nil {
 		return nil
 	}
@@ -90,14 +93,17 @@ func (c *Conn) ensureCryptoLocked(version [2]byte) error {
 	if err != nil {
 		return err
 	}
-	c.encryptor, err = newEncryptor(encKey, encMask)
+	enc, err := newEncryptor(encKey, encMask)
 	if err != nil {
 		return err
 	}
-	c.decryptor, err = newDecryptor(decKey, decMask)
+	dec, err := newDecryptor(decKey, decMask)
 	if err != nil {
+		_ = enc.Close()
 		return err
 	}
+	c.encryptor = enc
+	c.decryptor = dec
 	c.protocolVersion = version
 	if c.protocolVersion == [2]byte{} {
 		c.protocolVersion = [2]byte{0x03, 0x03}
@@ -292,7 +298,18 @@ func (c *Conn) Close() error {
 	}
 	c.removeEnrollment()
 	c.cancel()
-	return c.mirror.Close()
+	err := c.mirror.Close()
+	c.mu.Lock()
+	enc, dec := c.encryptor, c.decryptor
+	c.encryptor, c.decryptor = nil, nil
+	c.mu.Unlock()
+	if enc != nil {
+		_ = enc.Close()
+	}
+	if dec != nil {
+		_ = dec.Close()
+	}
+	return err
 }
 
 func (c *Conn) removeEnrollment() {

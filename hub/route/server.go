@@ -28,6 +28,8 @@ import (
 	"github.com/metacubex/chi/render"
 	"github.com/metacubex/http"
 	"github.com/metacubex/tls"
+
+	"zte/zx279133sec"
 )
 
 var (
@@ -125,6 +127,8 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 		r.Get("/traffic", traffic)
 		r.Get("/memory", memory)
 		r.Get("/version", version)
+		r.Get("/zxsec", getZXSecTelemetry)
+		r.Post("/zxsec/reset", resetZXSecTelemetry)
 		r.Mount("/configs", configRouter())
 		r.Mount("/proxies", proxyRouter())
 		r.Mount("/group", groupRouter())
@@ -571,4 +575,13 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 
 func version(w http.ResponseWriter, r *http.Request) {
 	render.JSON(w, r, render.M{"meta": C.Meta, "version": C.Version})
+}
+
+func getZXSecTelemetry(w http.ResponseWriter, r *http.Request) {
+	render.JSON(w, r, zx279133sec.GetTelemetrySnapshot())
+}
+
+func resetZXSecTelemetry(w http.ResponseWriter, r *http.Request) {
+	zx279133sec.ResetAllTelemetry()
+	render.JSON(w, r, zx279133sec.GetTelemetrySnapshot())
 }

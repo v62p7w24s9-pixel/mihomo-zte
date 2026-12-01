@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/metacubex/tls"
+
+	"zte/zx279133sec"
 )
 
 const (
@@ -356,7 +358,7 @@ func (d *preconnectDialer) dialTLSFresh(ctx context.Context, network, addr strin
 		_ = rawConn.Close()
 		return nil, err
 	}
-	return tlsConn, nil
+	return zx279133sec.UpgradeTLSConn(tlsConn), nil
 }
 
 func (d *preconnectDialer) close() {

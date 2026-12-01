@@ -1,7 +1,6 @@
 package crypto
 
 import (
-	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
@@ -17,6 +16,8 @@ import (
 	"github.com/metacubex/mihomo/common/pool"
 
 	"golang.org/x/crypto/chacha20poly1305"
+
+	"zte/zx279133sec"
 )
 
 // KeyUpdateAfterBytes controls automatic key rotation based on plaintext bytes.
@@ -141,11 +142,33 @@ func (c *RecordConn) Rekey(baseSend, baseRecv []byte) error {
 	}
 	c.releaseReadFrame()
 
+	zx279133sec.CloseAEAD(c.sendAEAD)
+	zx279133sec.CloseAEAD(c.recvAEAD)
 	c.sendAEAD = nil
 	c.recvAEAD = nil
 	c.sendAEADEpoch = 0
 	c.recvAEADEpoch = 0
 	return nil
+}
+
+func (c *RecordConn) Close() error {
+	var err error
+	if c.Conn != nil {
+		err = c.Conn.Close()
+	}
+	c.writeMu.Lock()
+	oldSend := c.sendAEAD
+	c.sendAEAD = nil
+	c.writeMu.Unlock()
+
+	c.readMu.Lock()
+	oldRecv := c.recvAEAD
+	c.recvAEAD = nil
+	c.readMu.Unlock()
+
+	zx279133sec.CloseAEAD(oldSend)
+	zx279133sec.CloseAEAD(oldRecv)
+	return err
 }
 
 func (c *RecordConn) resetTrafficState() error {
@@ -233,15 +256,12 @@ func (c *RecordConn) newAEADFor(base []byte, epoch uint32) (cipher.AEAD, error) 
 	key := deriveEpochKey(base, epoch, c.method)
 	switch c.method {
 	case "aes-128-gcm":
-		block, err := aes.NewCipher(key[:16])
-		if err != nil {
-			return nil, err
-		}
-		a, err := cipher.NewGCM(block)
+		a, err := zx279133sec.FastNewAESGCM(key[:16])
 		if err != nil {
 			return nil, err
 		}
 		if a.NonceSize() != recordHeaderSize {
+			zx279133sec.CloseAEAD(a)
 			return nil, fmt.Errorf("unexpected gcm nonce size: %d", a.NonceSize())
 		}
 		return a, nil
@@ -332,6 +352,7 @@ func (c *RecordConn) Write(p []byte) (int, error) {
 			if err != nil {
 				return total, err
 			}
+			zx279133sec.CloseAEAD(c.sendAEAD)
 			c.sendAEAD = a
 			c.sendAEADEpoch = c.sendEpoch
 		}
@@ -441,6 +462,7 @@ func (c *RecordConn) open(body, p []byte) (n int, plain []byte, err error) {
 		if err != nil {
 			return 0, nil, err
 		}
+		zx279133sec.CloseAEAD(c.recvAEAD)
 		c.recvAEAD = a
 		c.recvAEADEpoch = epoch
 	}

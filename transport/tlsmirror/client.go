@@ -10,6 +10,8 @@ import (
 	tlsC "github.com/metacubex/mihomo/component/tls"
 
 	"github.com/metacubex/tls"
+
+	"zte/zx279133sec"
 )
 
 func Dial(ctx context.Context, rawConn net.Conn, cfg ClientConfig) (*Conn, error) {
@@ -87,7 +89,7 @@ func Dial(ctx context.Context, rawConn net.Conn, cfg ClientConfig) (*Conn, error
 			_ = hidden.Close()
 			return nil, fmt.Errorf("%w: %w", errCarrierHandshake, err)
 		}
-		carrierTLS = uConn
+		carrierTLS = zx279133sec.UpgradeTLSConn(uConn)
 	} else {
 		if cfg.ECH != nil {
 			err = cfg.ECH.ClientHandle(ctx, tlsConfig)
@@ -101,7 +103,7 @@ func Dial(ctx context.Context, rawConn net.Conn, cfg ClientConfig) (*Conn, error
 			_ = hidden.Close()
 			return nil, fmt.Errorf("%w: %w", errCarrierHandshake, err)
 		}
-		carrierTLS = tlsConn
+		carrierTLS = zx279133sec.UpgradeTLSConn(tlsConn)
 	}
 	carrierALPN := tlsC.GetTLSConnectionState(carrierTLS).NegotiatedProtocol
 

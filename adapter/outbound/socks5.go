@@ -15,6 +15,8 @@ import (
 	"github.com/metacubex/mihomo/transport/socks5"
 
 	"github.com/metacubex/tls"
+
+	"zte/zx279133sec"
 )
 
 type Socks5 struct {
@@ -47,11 +49,10 @@ type Socks5Option struct {
 func (ss *Socks5) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (net.Conn, error) {
 	if ss.tls {
 		cc := tls.Client(c, ss.tlsConfig)
-		err := cc.HandshakeContext(ctx)
-		c = cc
-		if err != nil {
+		if err := cc.HandshakeContext(ctx); err != nil {
 			return nil, fmt.Errorf("%s connect error: %w", ss.addr, err)
 		}
+		c = zx279133sec.UpgradeTLSConn(cc)
 	}
 
 	var user *socks5.User
@@ -107,7 +108,7 @@ func (ss *Socks5) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 		if err != nil {
 			return nil, fmt.Errorf("%s connect error: %w", ss.addr, err)
 		}
-		c = cc
+		c = zx279133sec.UpgradeTLSConn(cc)
 	}
 
 	var user *socks5.User

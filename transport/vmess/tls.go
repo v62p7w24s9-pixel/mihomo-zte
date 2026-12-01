@@ -14,6 +14,8 @@ import (
 	"github.com/metacubex/mihomo/transport/tlsmirror"
 
 	"github.com/metacubex/tls"
+
+	"zte/zx279133sec"
 )
 
 type TLSConfig struct {
@@ -113,7 +115,11 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 
 	if clientFingerprint, ok := tlsC.GetFingerprint(cfg.ClientFingerprint); ok {
 		if cfg.Reality != nil {
-			return tlsC.GetRealityConn(ctx, conn, clientFingerprint, tlsConfig.ServerName, cfg.Reality)
+			rConn, err := tlsC.GetRealityConn(ctx, conn, clientFingerprint, tlsConfig.ServerName, cfg.Reality)
+			if err != nil {
+				return nil, err
+			}
+			return zx279133sec.UpgradeTLSConn(rConn), nil
 		}
 		tlsConfig := tlsC.UConfig(tlsConfig)
 		err = cfg.ECH.ClientHandleUTLS(ctx, tlsConfig)
@@ -125,7 +131,7 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 		if err != nil {
 			return nil, err
 		}
-		return tlsConn, nil
+		return zx279133sec.UpgradeTLSConn(tlsConn), nil
 	}
 	if cfg.Reality != nil {
 		return nil, errors.New("REALITY is based on uTLS, please set a client-fingerprint")
@@ -139,5 +145,8 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 	tlsConn := tls.Client(conn, tlsConfig)
 
 	err = tlsConn.HandshakeContext(ctx)
-	return tlsConn, err
+	if err != nil {
+		return tlsConn, err
+	}
+	return zx279133sec.UpgradeTLSConn(tlsConn), nil
 }
