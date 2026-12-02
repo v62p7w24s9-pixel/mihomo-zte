@@ -43,15 +43,25 @@ type AlgStats struct {
 	RX DirStats `json:"rx"`
 }
 
+// BatchStats records cross-goroutine SEC micro-batching telemetry.
+type BatchStats struct {
+	Submits          uint64 `json:"submits"`
+	TotalOps         uint64 `json:"total_ops"`
+	CoalescedBatches uint64 `json:"coalesced_batches"`
+	CoalescedOps     uint64 `json:"coalesced_ops"`
+	MaxBatchSize     uint64 `json:"max_batch_size"`
+}
+
 // TelemetrySnapshot is a JSON-serializable snapshot of all SDK data-plane counters.
 type TelemetrySnapshot struct {
-	AESGCM AlgStats `json:"aes_gcm"`
-	AESCCM AlgStats `json:"aes_ccm"`
-	AESCTR AlgStats `json:"aes_ctr"`
-	AESCBC AlgStats `json:"aes_cbc"`
-	AESECB AlgStats `json:"aes_ecb"`
-	SM4    AlgStats `json:"sm4"`
-	HMAC   AlgStats `json:"hmac"`
+	AESGCM AlgStats   `json:"aes_gcm"`
+	AESCCM AlgStats   `json:"aes_ccm"`
+	AESCTR AlgStats   `json:"aes_ctr"`
+	AESCBC AlgStats   `json:"aes_cbc"`
+	AESECB AlgStats   `json:"aes_ecb"`
+	SM4    AlgStats   `json:"sm4"`
+	HMAC   AlgStats   `json:"hmac"`
+	Batch  BatchStats `json:"batch"`
 }
 
 type atomicDirStats struct {
@@ -171,6 +181,51 @@ func (a *atomicAlgStats) reset() {
 	a.rx.reset()
 }
 
+type atomicBatchStats struct {
+	submits          atomic.Uint64
+	totalOps         atomic.Uint64
+	coalescedBatches atomic.Uint64
+	coalescedOps     atomic.Uint64
+	maxBatchSize     atomic.Uint64
+}
+
+func (b *atomicBatchStats) recordSubmit(n int) {
+	if n <= 0 {
+		return
+	}
+	un := uint64(n)
+	b.submits.Add(1)
+	b.totalOps.Add(un)
+	if n > 1 {
+		b.coalescedBatches.Add(1)
+		b.coalescedOps.Add(un)
+	}
+	for {
+		cur := b.maxBatchSize.Load()
+		if un <= cur || b.maxBatchSize.CompareAndSwap(cur, un) {
+			break
+		}
+	}
+}
+
+func (b *atomicBatchStats) snapshot() BatchStats {
+	return BatchStats{
+		Submits:          b.submits.Load(),
+		TotalOps:         b.totalOps.Load(),
+		CoalescedBatches: b.coalescedBatches.Load(),
+		CoalescedOps:     b.coalescedOps.Load(),
+		MaxBatchSize:     b.maxBatchSize.Load(),
+	}
+}
+
+func (b *atomicBatchStats) reset() {
+	b.submits.Store(0)
+	b.totalOps.Store(0)
+	b.coalescedBatches.Store(0)
+	b.coalescedOps.Store(0)
+	b.maxBatchSize.Store(0)
+}
+
 var sdkStats struct {
 	aesGCM atomicAlgStats
 	aesCCM atomicAlgStats
@@ -179,6 +234,7 @@ var sdkStats struct {
 	aesECB atomicAlgStats
 	sm4    atomicAlgStats
 	hmac   atomicAlgStats
+	batch  atomicBatchStats
 }
 
 // SnapshotTelemetry returns a point-in-time snapshot of all SDK data-plane counters.
@@ -191,6 +247,7 @@ func SnapshotTelemetry() TelemetrySnapshot {
 		AESECB: sdkStats.aesECB.snapshot(),
 		SM4:    sdkStats.sm4.snapshot(),
 		HMAC:   sdkStats.hmac.snapshot(),
+		Batch:  sdkStats.batch.snapshot(),
 	}
 }
 
@@ -203,6 +260,7 @@ func ResetTelemetry() {
 	sdkStats.aesECB.reset()
 	sdkStats.sm4.reset()
 	sdkStats.hmac.reset()
+	sdkStats.batch.reset()
 }
 
 // RecordOpHW records a hardware-executed operation for external/mock test backends.

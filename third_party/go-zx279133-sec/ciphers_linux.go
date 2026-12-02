@@ -121,7 +121,7 @@ func (c *hwCCM) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 	op.IV[0] = 15 - ccmNonceSize - 1 // L-1 = 2
 	copy(op.IV[1:1+ccmNonceSize], nonce)
 
-	err := c.dev.SubmitOne(&op)
+	err := c.dev.SubmitCoalesced(&op)
 	if err != nil || op.Status != 0 {
 		c.dev.ReleaseSlot(slotOff)
 		sdkStats.aesCCM.tx.recordSW(pLen, FallbackIOCTLErr)
@@ -185,7 +185,7 @@ func (c *hwCCM) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, err
 	op.IV[0] = 15 - ccmNonceSize - 1
 	copy(op.IV[1:1+ccmNonceSize], nonce)
 
-	err := c.dev.SubmitOne(&op)
+	err := c.dev.SubmitCoalesced(&op)
 	st := op.Status
 	if err != nil {
 		c.dev.ReleaseSlot(slotOff)
@@ -364,7 +364,7 @@ func (c *hwCTR) XORKeyStream(dst, src []byte) {
 		op.PayloadLen = uint32(chunk)
 		op.IV = c.ctr
 
-		err := c.dev.SubmitOne(&op)
+		err := c.dev.SubmitCoalesced(&op)
 		if err != nil || op.Status != 0 {
 			c.dev.ReleaseSlot(slotOff)
 			sdkStats.aesCTR.tx.recordSW(len(src)-off, FallbackIOCTLErr)
@@ -540,7 +540,7 @@ func (c *hwCBC) cryptWithChain(dst, src []byte, curIV *[aes.BlockSize]byte) {
 		op.PayloadLen = uint32(chunk)
 		op.IV = *curIV
 
-		err := c.dev.SubmitOne(&op)
+		err := c.dev.SubmitCoalesced(&op)
 		if err != nil || op.Status != 0 {
 			c.dev.ReleaseSlot(slotOff)
 			stats.recordSW(len(src)-off, FallbackIOCTLErr)
@@ -682,7 +682,7 @@ func (e *hwECB) crypt(dst, src []byte, dir uint8) {
 		op.Dir = dir
 		op.DataOff = slotOff
 		op.PayloadLen = uint32(chunk)
-		err := e.dev.SubmitOne(&op)
+		err := e.dev.SubmitCoalesced(&op)
 		if err != nil || op.Status != 0 {
 			e.dev.ReleaseSlot(slotOff)
 			stats.recordSW(len(src)-off, FallbackIOCTLErr)
@@ -822,7 +822,7 @@ func (h *hwHMACSHA256) Sum(b []byte) []byte {
 	op.TagLen = sha256.Size
 	op.DataOff = slotOff
 	op.PayloadLen = uint32(n)
-	err := h.dev.SubmitOne(&op)
+	err := h.dev.SubmitCoalesced(&op)
 	if err != nil || op.Status != 0 {
 		h.dev.ReleaseSlot(slotOff)
 		return swFallback(FallbackIOCTLErr)

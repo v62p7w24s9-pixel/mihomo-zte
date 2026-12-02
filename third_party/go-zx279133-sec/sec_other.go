@@ -36,6 +36,9 @@ func (d *Device) SubmitOne(op *Op) error {
 	}
 	return ErrUnavailable
 }
+func (d *Device) SubmitCoalesced(op *Op) error {
+	return d.SubmitOne(op)
+}
 func (d *Device) SubmitBatch(ops []Op) (bool, error) {
 	if len(ops) == 0 || len(ops) > MaxBatch {
 		return false, ErrInvalidArg

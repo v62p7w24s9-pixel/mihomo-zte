@@ -33,6 +33,7 @@ type Device struct {
 	noSubmitOne     atomic.Bool
 	lastGCRetryNano atomic.Int64
 	drained         chan struct{}
+	batcher         *batchCoalescer
 }
 
 var (
@@ -107,14 +108,22 @@ func OpenDevice(arenaBytes uint32) (*Device, error) {
 		pool <- i * info.SlotSize
 	}
 
-	return &Device{
+	d := &Device{
 		fd:       fd,
 		arena:    arena,
 		info:     info,
 		slotPool: pool,
 		slotUsed: make([]atomic.Bool, numSlots),
 		drained:  make(chan struct{}),
-	}, nil
+	}
+	if !BatchDisabledByEnv() {
+		maxB := int(numSlots)
+		if maxB > MaxBatch {
+			maxB = MaxBatch
+		}
+		d.batcher = newBatchCoalescer(maxB, d.SubmitBatch)
+	}
+	return d, nil
 }
 
 func (d *Device) acquireRef() bool {
@@ -294,6 +303,16 @@ func (d *Device) SubmitOne(op *Op) error {
 	_, err := d.SubmitBatch(ops[:])
 	*op = ops[0]
 	return err
+}
+
+// SubmitCoalesced submits a single zero-copy operation through the device's
+// Leader/Follower micro-batcher so concurrent goroutines coalesce into a single
+// SubmitBatch ioctl with zero added latency when uncontended.
+func (d *Device) SubmitCoalesced(op *Op) error {
+	if d != nil && d.batcher != nil {
+		return d.batcher.Submit(op)
+	}
+	return d.SubmitOne(op)
 }
 
 // SubmitBatch submits 1..64 zero-copy operations in a single ioctl.
@@ -477,7 +496,7 @@ func (g *hwGCM) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 	op.PayloadLen = uint32(pLen)
 	copy(op.IV[:12], nonce)
 
-	err := g.dev.SubmitOne(&op)
+	err := g.dev.SubmitCoalesced(&op)
 	if err != nil || op.Status != 0 {
 		g.dev.ReleaseSlot(slotOff)
 		sdkStats.aesGCM.tx.recordSW(pLen, FallbackIOCTLErr)
@@ -541,7 +560,7 @@ func (g *hwGCM) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, err
 	op.PayloadLen = uint32(pLen)
 	copy(op.IV[:12], nonce)
 
-	err := g.dev.SubmitOne(&op)
+	err := g.dev.SubmitCoalesced(&op)
 	st := op.Status
 	if err != nil {
 		g.dev.ReleaseSlot(slotOff)
