@@ -5,7 +5,10 @@ package zx279133sec
 
 import (
 	"net"
+	"os"
 	"runtime"
+	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -156,4 +159,38 @@ func EnableKTLS(conn *net.TCPConn, dir KTLSDir, version uint16, cipherSuite uint
 		runtime.KeepAlive(&ci)
 		return err
 	}
+}
+
+var (
+	ktlsProbeOnce sync.Once
+	ktlsAvailable bool
+)
+
+// ProbeKTLSAvailable reports whether the running Linux kernel has CONFIG_TLS (net/tls ULP)
+// enabled. The result is cached after the first call.
+func ProbeKTLSAvailable() bool {
+	ktlsProbeOnce.Do(func() {
+		if data, err := os.ReadFile("/proc/sys/net/ipv4/tcp_available_ulp"); err == nil {
+			for _, f := range strings.Fields(string(data)) {
+				if f == "tls" {
+					ktlsAvailable = true
+					return
+				}
+			}
+		}
+		fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+		if err != nil {
+			return
+		}
+		defer syscall.Close(fd)
+		ulpName := [4]byte{'t', 'l', 's', 0}
+		_, _, errno := syscall.Syscall6(syscall.SYS_SETSOCKOPT, uintptr(fd),
+			solTCP, tcpULP, uintptr(unsafe.Pointer(&ulpName[0])),
+			uintptr(len(ulpName)), 0)
+		runtime.KeepAlive(&ulpName)
+		// On Linux, tcp_set_ulp() checks ULP registration first: ENOENT means CONFIG_TLS
+		// is absent; ENOTCONN (or 0) means the "tls" ULP is registered in the kernel.
+		ktlsAvailable = (errno == 0 || errno == syscall.ENOTCONN)
+	})
+	return ktlsAvailable
 }

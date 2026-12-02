@@ -72,12 +72,13 @@ type zxsecDeviceSnapshot struct {
 }
 
 type zxsecFullTelemetry struct {
-	Enabled              bool                        `json:"enabled"`
-	DisabledByEnv        bool                        `json:"disabled_by_env"`
-	AESPriorityPreferred bool                        `json:"aes_priority_preferred"`
-	Device               *zxsecDeviceSnapshot        `json:"device,omitempty"`
-	Sessions             zxsecTelemetry              `json:"sessions"`
-	TLS                  zxsecTLSTelemetry           `json:"tls"`
+	Enabled              bool                          `json:"enabled"`
+	DisabledByEnv        bool                          `json:"disabled_by_env"`
+	AESPriorityPreferred bool                          `json:"aes_priority_preferred"`
+	KTLSAvailable        bool                          `json:"ktls_available"`
+	Device               *zxsecDeviceSnapshot          `json:"device,omitempty"`
+	Sessions             zxsecTelemetry                `json:"sessions"`
+	TLS                  zxsecTLSTelemetry             `json:"tls"`
 	Dataplane            zx279133sec.TelemetrySnapshot `json:"dataplane"`
 }
 
@@ -240,6 +241,7 @@ func buildZXSecFullTelemetry() any {
 		Enabled:              enabled,
 		DisabledByEnv:        disabledEnv,
 		AESPriorityPreferred: zxsecHardwareAESPreferred(),
+		KTLSAvailable:        zx279133sec.ProbeKTLSAvailable(),
 		Sessions:             currentZXSecStats(),
 		TLS:                  currentZXSecTLSStats(),
 		Dataplane:            zx279133sec.SnapshotTelemetry(),

@@ -26,3 +26,8 @@ func EnableKTLS(conn *net.TCPConn, dir KTLSDir, version uint16, cipherSuite uint
 	}
 	return ErrUnavailable
 }
+
+// ProbeKTLSAvailable reports whether the host kernel supports Linux kTLS (CONFIG_TLS).
+func ProbeKTLSAvailable() bool {
+	return false
+}
