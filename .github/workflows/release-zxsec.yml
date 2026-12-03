@@ -138,6 +138,18 @@ jobs:
 
           echo "Resolved version=${VERSION}, publish_release=${PUBLISH_RELEASE}, prerelease=${PRERELEASE}"
 
+      - name: Install UPX 5.3.1
+        run: |
+          set -euo pipefail
+          UPX_VER="5.3.1"
+          UPX_TAR="upx-${UPX_VER}-amd64_linux.tar.xz"
+          UPX_SHA256="a559745c9de96101f77cab4a71c396556181b748fcade73e51cc5a6268dcecad"
+          curl -fsSL "https://github.com/upx/upx/releases/download/v${UPX_VER}/${UPX_TAR}" -o "/tmp/${UPX_TAR}"
+          echo "${UPX_SHA256}  /tmp/${UPX_TAR}" | sha256sum -c -
+          tar -xJf "/tmp/${UPX_TAR}" -C /tmp
+          sudo install -m 0755 "/tmp/upx-${UPX_VER}-amd64_linux/upx" /usr/local/bin/upx
+          upx --version | head -n 2
+
       - name: Build static Linux ARM64 binary
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -156,7 +168,7 @@ jobs:
             .
 
           FILE_INFO="$(file "${RAW_BIN}")"
-          echo "Artifact: ${FILE_INFO}"
+          echo "Artifact (raw): ${FILE_INFO}"
           case "${FILE_INFO}" in
             *"ELF 64-bit LSB executable"*"ARM aarch64"*"statically linked"*) ;;
             *)
@@ -169,6 +181,19 @@ jobs:
             echo "ERROR: version string '${VERSION}' not found in compiled binary" >&2
             exit 1
           fi
+
+          RAW_BYTES="$(wc -c < "${RAW_BIN}" | tr -d '[:space:]')"
+          upx --lzma -q "${RAW_BIN}"
+          PACKED_INFO="$(file "${RAW_BIN}")"
+          PACKED_BYTES="$(wc -c < "${RAW_BIN}" | tr -d '[:space:]')"
+          echo "Artifact (UPX): ${PACKED_INFO} (${RAW_BYTES} -> ${PACKED_BYTES} bytes)"
+          case "${PACKED_INFO}" in
+            *"ELF 64-bit LSB executable"*"ARM aarch64"*"statically linked"*) ;;
+            *)
+              echo "ERROR: UPX-packed binary failed ELF check" >&2
+              exit 1
+              ;;
+          esac
 
           gzip -9 -n -c "${RAW_BIN}" > "${GZ_BIN}"
           (
@@ -204,7 +229,7 @@ jobs:
             echo ""
             echo "- **Version**: \`${VERSION}\`"
             echo "- **Build Time**: \`${BUILD_TIME}\`"
-            echo "- **Target**: \`linux/arm64\` (static, \`with_gvisor\`)"
+            echo "- **Target**: \`linux/arm64\` (static, \`with_gvisor\`, UPX 5.3.1 \`--lzma\`)"
             echo "- **Hardware Acceleration**: ZTE ZX279133/ZX279132 BTTL SEC full-algorithm offload (\`AES-128/192/256-GCM\`, \`AES-128-CCM\`, \`AES-CTR\`, \`AES-CBC\`, \`HMAC-SHA256\`), TLS 1.3 \`KeyUpdate\` re-upgrade, VLESS Vision direct release, AES cipher priority on non-FEAT_AES ARM64, and \`/zxsec\` telemetry API."
             echo ""
             echo "### SHA256SUMS"
