@@ -43,6 +43,9 @@ type zxsecTLSTelemetry struct {
 	UpgradeAttempts         uint64            `json:"upgrade_attempts"`
 	UpgradeOKGCM            uint64            `json:"upgrade_ok_gcm"`
 	UpgradeOKCBC            uint64            `json:"upgrade_ok_cbc"`
+	KTLSTXUpgraded          uint64            `json:"ktls_tx_upgraded"`
+	KTLSRXUpgraded          uint64            `json:"ktls_rx_upgraded"`
+	KTLSFallbackPD1         uint64            `json:"ktls_fallback_pd1"`
 	SkipDisabled            uint64            `json:"skip_disabled"`
 	SkipUnsupportedType     uint64            `json:"skip_unsupported_type"`
 	SkipHandshakeIncomplete uint64            `json:"skip_handshake_incomplete"`
@@ -80,6 +83,8 @@ type zxsecFullTelemetry struct {
 	Sessions             zxsecTelemetry                `json:"sessions"`
 	TLS                  zxsecTLSTelemetry             `json:"tls"`
 	Dataplane            zx279133sec.TelemetrySnapshot `json:"dataplane"`
+	Memory               zxsecMemoryTelemetry          `json:"memory"`
+	DirectOffload        DirectOffloadTelemetry        `json:"direct_offload"`
 }
 
 var (
@@ -96,6 +101,9 @@ var (
 	zxsecTLSUpgradeAttempts         atomic.Uint64
 	zxsecTLSUpgradeOKGCM            atomic.Uint64
 	zxsecTLSUpgradeOKCBC            atomic.Uint64
+	zxsecTLSKTLSTXUpgraded          atomic.Uint64
+	zxsecTLSKTLSRXUpgraded          atomic.Uint64
+	zxsecTLSKTLSFallbackPD1         atomic.Uint64
 	zxsecTLSSkipDisabled            atomic.Uint64
 	zxsecTLSSkipUnsupportedType     atomic.Uint64
 	zxsecTLSSkipHandshakeIncomplete atomic.Uint64
@@ -169,6 +177,9 @@ func currentZXSecTLSStats() zxsecTLSTelemetry {
 		UpgradeAttempts:         zxsecTLSUpgradeAttempts.Load(),
 		UpgradeOKGCM:            zxsecTLSUpgradeOKGCM.Load(),
 		UpgradeOKCBC:            zxsecTLSUpgradeOKCBC.Load(),
+		KTLSTXUpgraded:          zxsecTLSKTLSTXUpgraded.Load(),
+		KTLSRXUpgraded:          zxsecTLSKTLSRXUpgraded.Load(),
+		KTLSFallbackPD1:         zxsecTLSKTLSFallbackPD1.Load(),
 		SkipDisabled:            zxsecTLSSkipDisabled.Load(),
 		SkipUnsupportedType:     zxsecTLSSkipUnsupportedType.Load(),
 		SkipHandshakeIncomplete: zxsecTLSSkipHandshakeIncomplete.Load(),
@@ -207,6 +218,9 @@ func resetZXSecCounters() {
 	zxsecTLSUpgradeAttempts.Store(0)
 	zxsecTLSUpgradeOKGCM.Store(0)
 	zxsecTLSUpgradeOKCBC.Store(0)
+	zxsecTLSKTLSTXUpgraded.Store(0)
+	zxsecTLSKTLSRXUpgraded.Store(0)
+	zxsecTLSKTLSFallbackPD1.Store(0)
 	zxsecTLSSkipDisabled.Store(0)
 	zxsecTLSSkipUnsupportedType.Store(0)
 	zxsecTLSSkipHandshakeIncomplete.Store(0)
@@ -223,6 +237,7 @@ func resetZXSecCounters() {
 	zxsecNonHWSuiteCounts = nil
 	zxsecNonHWSuiteMu.Unlock()
 
+	resetZXSecDirectOffloadCounters()
 	zx279133sec.ResetTelemetry()
 }
 
@@ -245,6 +260,8 @@ func buildZXSecFullTelemetry() any {
 		Sessions:             currentZXSecStats(),
 		TLS:                  currentZXSecTLSStats(),
 		Dataplane:            zx279133sec.SnapshotTelemetry(),
+		Memory:               currentZXSecMemoryStats(),
+		DirectOffload:        currentZXSecDirectOffloadStats(),
 	}
 	if backend != nil {
 		info := backend.Info()
@@ -562,6 +579,20 @@ func (t *trackedZXSecAEAD) Close() error {
 	return nil
 }
 
+func (t *trackedZXSecAEAD) SealArenaBatch(items []zx279133sec.AEADBatchItem) error {
+	if t == nil || t.AEAD == nil {
+		return zx279133sec.ErrInvalidArg
+	}
+	return zx279133sec.SealArenaBatch(t.AEAD, items)
+}
+
+func (t *trackedZXSecAEAD) OpenArenaBatch(items []zx279133sec.AEADBatchItem) error {
+	if t == nil || t.AEAD == nil {
+		return zx279133sec.ErrInvalidArg
+	}
+	return zx279133sec.OpenArenaBatch(t.AEAD, items)
+}
+
 func (t *trackedZXSecStream) finalize() {
 	_ = t.Close()
 }
@@ -817,11 +848,7 @@ func (m *zxsecSSMethod) DialConn(conn net.Conn, destination M.Socksaddr) (net.Co
 		tr.closeAll()
 		return nil, err
 	}
-	return &zxsecTrackedConn{
-		ExtendedConn: N.NewExtendedConn(ssConn),
-		raw:          ssConn,
-		tracker:      tr,
-	}, nil
+	return newZXSecSSFastConn(ssConn, tr), nil
 }
 
 func (m *zxsecSSMethod) DialEarlyConn(conn net.Conn, destination M.Socksaddr) net.Conn {
@@ -831,11 +858,7 @@ func (m *zxsecSSMethod) DialEarlyConn(conn net.Conn, destination M.Socksaddr) ne
 	tr := &zxsecConnAEADTracker{}
 	cloned := m.cloneWithTracker(tr)
 	ssConn := cloned.DialEarlyConn(conn, destination)
-	return &zxsecTrackedConn{
-		ExtendedConn: N.NewExtendedConn(ssConn),
-		raw:          ssConn,
-		tracker:      tr,
-	}
+	return newZXSecSSFastConn(ssConn, tr)
 }
 
 func (m *zxsecSSMethod) DialPacketConn(conn net.Conn) singNet.NetPacketConn {

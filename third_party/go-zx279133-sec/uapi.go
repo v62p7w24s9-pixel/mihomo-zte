@@ -31,6 +31,8 @@ type StatelessCBC interface {
 const (
 	DevPath               = "/dev/zx279133-sec"
 	EnvNoHWSEC            = "MIHOMO_NO_HW_SEC"
+	EnvSingboxNoHWSEC     = "SINGBOX_NO_HW_SEC"
+	EnvPrismNoHWSEC       = "PRISM_NO_HW_SEC"
 	ABIVersion            = 1
 	DirEncrypt            = 0
 	DirDecrypt            = 1
@@ -42,8 +44,8 @@ const (
 	DefaultArenaSize      = 2 * 1024 * 1024 // 32 * 64 KiB concurrent zero-copy slots
 	LowMemArenaSize       = 512 * 1024      // 256 MiB routers (e.g. F7005MV3)
 	LowMemThresholdKiB    = 384 * 1024      // < 384 MiB MemTotal -> LowMemArenaSize
-	DefaultMinHWBytes     = 256             // < 256B uses software cipher.AEAD (0 syscall)
-	SingleQueueMinHWBytes = 512             // ZX279133S PD0 1Q-Mux threshold
+	DefaultMinHWBytes     = 128             // < 128B uses software cipher.AEAD (0 syscall)
+	SingleQueueMinHWBytes = 128             // ZX279133S PD0 1Q-Mux threshold (Cached Arena + 0-IRQ spin beats SW >= 64-128B)
 	gcRetryCooldown       = 5 * time.Second
 	gcmTagSize            = 16
 	gcmStandardNonceSz    = 12
@@ -53,10 +55,15 @@ const (
 	BatchFlagArenaOps = 1 << 0
 )
 
-// DisabledByEnv reports whether hardware SEC/kTLS offload is disabled via MIHOMO_NO_HW_SEC.
-func DisabledByEnv() bool {
-	v := strings.TrimSpace(os.Getenv(EnvNoHWSEC))
+func isEnvTrue(name string) bool {
+	v := strings.TrimSpace(os.Getenv(name))
 	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+}
+
+// DisabledByEnv reports whether hardware SEC/kTLS offload is disabled via
+// SINGBOX_NO_HW_SEC, PRISM_NO_HW_SEC, or MIHOMO_NO_HW_SEC.
+func DisabledByEnv() bool {
+	return isEnvTrue(EnvSingboxNoHWSEC) || isEnvTrue(EnvPrismNoHWSEC) || isEnvTrue(EnvNoHWSEC)
 }
 
 // parseMemTotalKiB extracts MemTotal (in KiB) from /proc/meminfo text.
@@ -86,8 +93,8 @@ func RecommendedArenaSize(memTotalKiB uint64) uint32 {
 }
 
 // RecommendedMinHWBytes selects the hardware offload byte threshold.
-// If requested > 0, it is honored verbatim; otherwise ZX279133S single-queue
-// PD0 (queueID == 0) uses 512B while multi-queue PD1..PD3 uses 256B.
+// If requested > 0, it is honored verbatim; otherwise both PD0 1Q-Mux and
+// multi-queue PD1..PD3 default to 128B (empirical AES-GCM crossover <= 64B).
 func RecommendedMinHWBytes(queueID uint32, requested int) int {
 	if requested > 0 {
 		return requested

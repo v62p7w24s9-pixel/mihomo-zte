@@ -52,7 +52,7 @@ func (ss *Socks5) StreamConnContext(ctx context.Context, c net.Conn, metadata *C
 		if err := cc.HandshakeContext(ctx); err != nil {
 			return nil, fmt.Errorf("%s connect error: %w", ss.addr, err)
 		}
-		c = zx279133sec.UpgradeTLSConn(cc)
+		c = zx279133sec.UpgradeTLSConnWithKTLS(cc, true)
 	}
 
 	var user *socks5.User

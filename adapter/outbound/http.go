@@ -51,7 +51,7 @@ func (h *Http) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Me
 		if err := cc.HandshakeContext(ctx); err != nil {
 			return nil, fmt.Errorf("%s connect error: %w", h.addr, err)
 		}
-		c = zx279133sec.UpgradeTLSConn(cc)
+		c = zx279133sec.UpgradeTLSConnWithKTLS(cc, true)
 	}
 
 	// The proxy may send the target's first bytes right behind its response.

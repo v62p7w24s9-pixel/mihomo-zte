@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"unsafe"
 
 	tlsC "github.com/metacubex/mihomo/component/tls"
@@ -44,15 +45,21 @@ type tlsHalfOffsets struct {
 	cipherOff        uintptr
 	hasTrafficSecret bool
 	secretOff        uintptr
+	hasSeq           bool
+	seqOff           uintptr
+	hasErr           bool
+	errOff           uintptr
 }
 
 var (
 	tlsOffsetsCache sync.Map // map[reflect.Type]tlsHalfOffsets
 	netConnIfaceTyp = reflect.TypeOf((*net.Conn)(nil)).Elem()
 	aeadIfaceTyp    = reflect.TypeOf((*cipher.AEAD)(nil)).Elem()
+	errorIfaceTyp   = reflect.TypeOf((*error)(nil)).Elem()
 	mutexTyp        = reflect.TypeOf(sync.Mutex{})
 	atomicBoolTyp   = reflect.TypeOf(atomic.Bool{})
 	byteSliceTyp    = reflect.TypeOf([]byte(nil))
+	ktlsTestForceOK atomic.Bool
 )
 
 // hwSessionReleaseConn sits in-place at internal c.conn inside tls.Conn / utls.Conn / gotls.Conn
@@ -71,6 +78,12 @@ type hwSessionReleaseConn struct {
 	off                tlsHalfOffsets
 	installedInCipher  any
 	installedOutCipher any
+	ktlsTX             bool
+	ktlsTCPConn        *net.TCPConn
+	ktlsRawConn        syscall.RawConn
+	ktlsSuite          uint16
+	ktlsShadowAEAD     cipher.AEAD
+	ktlsShadowSeq      [8]byte
 }
 
 func sameInterface(a, b any) bool {
@@ -101,10 +114,46 @@ func (w *hwSessionReleaseConn) Read(b []byte) (int, error) {
 }
 
 func (w *hwSessionReleaseConn) Write(b []byte) (int, error) {
+	if w.ktlsTX {
+		return w.forwardInternalTLS13RecordToKTLS(b)
+	}
 	if !w.closed.Load() && !w.txReleased.Load() && w.connPtr != nil {
 		w.maybeReupgradeOut()
 	}
 	return w.Conn.Write(b)
+}
+
+func (w *hwSessionReleaseConn) maybeRekeyKTLSTXLocked() {
+	if !w.ktlsTX || w.closed.Load() || w.connPtr == nil || !w.off.hasTrafficSecret || !w.off.hasSeq {
+		return
+	}
+	outPtr := unsafe.Add(w.connPtr, w.off.outOff)
+	outCipherPtr := (*any)(unsafe.Add(outPtr, w.off.cipherOff))
+	cur := *outCipherPtr
+	if cur == nil || sameInterface(cur, w.installedOutCipher) {
+		return
+	}
+	w.installedOutCipher = cur
+	secret := *(*[]byte)(unsafe.Add(outPtr, w.off.secretOff))
+	seq := *(*[8]byte)(unsafe.Add(outPtr, w.off.seqOff))
+	suite := *(*uint16)(unsafe.Add(w.connPtr, w.off.suiteOff))
+	if cloned, ok := cloneUserspaceXORNonceAEAD(cur); ok {
+		w.ktlsShadowAEAD = cloned
+		w.ktlsShadowSeq = seq
+	}
+	txKey := deriveTLS13TrafficKey(suite, secret)
+	txIV := deriveTLS13TrafficIV(suite, secret)
+	defer func() {
+		clear(txKey)
+		clear(txIV)
+	}()
+	if len(txKey) > 0 && len(txIV) == 12 && verifyTLS13KTLSTuple(cur, txKey, txIV, seq) {
+		if err := ktlsAttachFunc(w.ktlsTCPConn, w.ktlsRawConn, zx279133sec.TLSVersion13, w.ktlsSuite, txKey, txIV, seq[:]); err == nil {
+			zxsecTLSKeyUpdateReupgrades.Add(1)
+		} else {
+			zxsecTLSKeyUpdateFailures.Add(1)
+		}
+	}
 }
 
 func (w *hwSessionReleaseConn) maybeReupgradeIn() {
@@ -258,6 +307,9 @@ func (w *hwSessionReleaseConn) Close() error {
 func releaseZXSecTLSSession(conn net.Conn, dir zx279133sec.KTLSDir) bool {
 	cur := conn
 	for depth := 0; cur != nil && depth < 8; depth++ {
+		if kc, ok := cur.(interface{ ReleaseZXSecSession(zx279133sec.KTLSDir) bool }); ok {
+			return kc.ReleaseZXSecSession(dir)
+		}
 		if w, ok := cur.(*hwSessionReleaseConn); ok {
 			return w.releaseDir(dir)
 		}
@@ -351,6 +403,17 @@ func probeTLSHalfOffsets(t reflect.Type) (off tlsHalfOffsets) {
 		off.hasTrafficSecret = true
 		off.secretOff = secretField.Offset
 	}
+	if seqField, ok := hcType.FieldByName("seq"); ok &&
+		seqField.Type.Kind() == reflect.Array &&
+		seqField.Type.Len() == 8 &&
+		seqField.Type.Elem().Kind() == reflect.Uint8 {
+		off.hasSeq = true
+		off.seqOff = seqField.Offset
+	}
+	if errField, ok := hcType.FieldByName("err"); ok && errField.Type == errorIfaceTyp {
+		off.hasErr = true
+		off.errOff = errField.Offset
+	}
 	return off
 }
 
@@ -396,7 +459,15 @@ func resolveTLSConnTarget(conn net.Conn) (reflect.Type, unsafe.Pointer, bool) {
 // hardware AES-GCM or TLS 1.2 AES-CBC on both halfConns and installs hwSessionReleaseConn
 // at c.conn, returning the outer TLS connection unmodified.
 func upgradeZXSecTLSConn(conn net.Conn) net.Conn {
+	return upgradeZXSecTLSConnWithKTLS(conn, false)
+}
+
+func upgradeZXSecTLSConnWithKTLS(conn net.Conn, allowKTLSTX bool) net.Conn {
 	if conn == nil {
+		return conn
+	}
+	if _, alreadyKTLS := conn.(*ktlsTXConn); alreadyKTLS {
+		zxsecTLSSkipAlreadyUpgraded.Add(1)
 		return conn
 	}
 	zxsecTLSUpgradeAttempts.Add(1)
@@ -461,6 +532,69 @@ func upgradeZXSecTLSConn(conn net.Conn) net.Conn {
 	if off.hasTrafficSecret {
 		inSecret = *(*[]byte)(unsafe.Add(inPtr, off.secretOff))
 		outSecret = *(*[]byte)(unsafe.Add(outPtr, off.secretOff))
+	}
+
+	// Attempt bare-TCP TLS 1.3 SOL_TLS TX offload (BTTL SEC PD0 + splice) when explicitly allowed.
+	if allowKTLSTX && (AutoKTLSTXEnabled() || ktlsTestForceOK.Load()) {
+		bareConn, tcpConn, rawSyscallConn, isBareTCP := ktlsExtractBareConnFunc(origNetConn)
+		ktlsSuite, suiteOK := ktlsCipherForTLS13Suite(suite)
+		if isBareTCP && bareConn != nil && vers == tlsVersion13 && suiteOK &&
+			off.hasTrafficSecret && off.hasSeq && len(outSecret) > 0 {
+			outSeq := *(*[8]byte)(unsafe.Add(outPtr, off.seqOff))
+			txKey := deriveTLS13TrafficKey(suite, outSecret)
+			txIV := deriveTLS13TrafficIV(suite, outSecret)
+			tupleOK := verifyTLS13KTLSTuple(*outCipherPtr, txKey, txIV, outSeq)
+			var attachErr error
+			if tupleOK {
+				attachErr = ktlsAttachFunc(tcpConn, rawSyscallConn, zx279133sec.TLSVersion13, ktlsSuite, txKey, txIV, outSeq[:])
+			}
+			clear(txKey)
+			clear(txIV)
+			if tupleOK && attachErr == nil {
+				// TX is now offloaded to kernel SOL_TLS (PD0); upgrade ONLY RX to PD1 (saving 1 PD1 slot).
+				newInCipher, rxHW, _, statusIn := buildUpgradedHalfCipher(*inCipherPtr, vers, suite, inSecret, true)
+				if statusIn == halfStatusOK {
+					*inCipherPtr = newInCipher
+				} else {
+					recordHalfUpgradeSkip(statusIn, suite)
+					newInCipher = *inCipherPtr
+				}
+				shadowAEAD, _ := cloneUserspaceXORNonceAEAD(*outCipherPtr)
+				rel := &hwSessionReleaseConn{
+					Conn:               origNetConn,
+					rxHW:               rxHW,
+					connPtr:            connPtr,
+					off:                off,
+					installedInCipher:  newInCipher,
+					installedOutCipher: *outCipherPtr,
+					ktlsTX:             true,
+					ktlsTCPConn:        tcpConn,
+					ktlsRawConn:        rawSyscallConn,
+					ktlsSuite:          ktlsSuite,
+					ktlsShadowAEAD:     shadowAEAD,
+					ktlsShadowSeq:      outSeq,
+				}
+				rel.txReleased.Store(true)
+				*innerConnPtr = rel
+				var outErrPtr *error
+				if off.hasErr {
+					outErrPtr = (*error)(unsafe.Add(outPtr, off.errOff))
+				}
+				zxsecTLSKTLSTXUpgraded.Add(1)
+				if statusIn == halfStatusOK {
+					zxsecTLSUpgradeOKGCM.Add(1)
+				}
+				return &ktlsTXConn{
+					Conn:      conn,
+					bareConn:  bareConn,
+					rawConn:   rawSyscallConn,
+					outMu:     outMu,
+					outErrPtr: outErrPtr,
+					release:   rel,
+				}
+			}
+		}
+		zxsecTLSKTLSFallbackPD1.Add(1)
 	}
 
 	newOutCipher, txHW, kindOut, statusOut := buildUpgradedHalfCipher(*outCipherPtr, vers, suite, outSecret, false)

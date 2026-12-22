@@ -42,6 +42,7 @@ func zxsecGetBackend() zxsecBackend {
 
 func clearZXSecHooks() {
 	zx279133sec.UpgradeTLSConnHook = nil
+	zx279133sec.UpgradeTLSConnKTLSHook = nil
 	zx279133sec.ReleaseTLSSessionHook = nil
 	zx279133sec.WrapSSMethodHook = nil
 	zx279133sec.NewAESGCMHook = nil
@@ -50,12 +51,17 @@ func clearZXSecHooks() {
 	zx279133sec.NewAESCBCHook = nil
 	zx279133sec.NewHMACSHA256Hook = nil
 	zx279133sec.HardwareAESPreferredHook = nil
+	zx279133sec.PreferredTLS12CipherSuitesHook = nil
 }
 
 func initZXSecWithOpener(openFn func() (zxsecBackend, error)) {
-	// Telemetry snapshot/reset hooks remain registered even when disabled so /zxsec reports accurate state.
+	// Apply adaptive embedded GOMEMLIMIT/GCPercent fallback even when run directly via CLI.
+	ApplyRuntimeMemoryTuning(false, false)
+
+	// Telemetry snapshot/reset & NPU direct offload hooks remain registered even when SEC crypto is disabled.
 	zx279133sec.TelemetrySnapshotHook = buildZXSecFullTelemetry
 	zx279133sec.ResetTelemetryHook = resetZXSecCounters
+	zx279133sec.RecordDirectFlowHook = recordZXSecDirectFlow
 
 	if zx279133sec.DisabledByEnv() {
 		zxsecDisabled.Store(true)
@@ -88,6 +94,7 @@ func initZXSecWithOpener(openFn func() (zxsecBackend, error)) {
 
 	zxsecSetBackend(backend)
 	zx279133sec.UpgradeTLSConnHook = upgradeZXSecTLSConn
+	zx279133sec.UpgradeTLSConnKTLSHook = upgradeZXSecTLSConnWithKTLS
 	zx279133sec.ReleaseTLSSessionHook = releaseZXSecTLSSession
 	zx279133sec.WrapSSMethodHook = wrapZXSecSSMethod
 	zx279133sec.NewAESGCMHook = newTrackedZXSecAESGCM
@@ -96,6 +103,7 @@ func initZXSecWithOpener(openFn func() (zxsecBackend, error)) {
 	zx279133sec.NewAESCBCHook = newTrackedZXSecAESCBC
 	zx279133sec.NewHMACSHA256Hook = newTrackedZXSecHMACSHA256
 	zx279133sec.HardwareAESPreferredHook = zxsecHardwareAESPreferred
+	zx279133sec.PreferredTLS12CipherSuitesHook = PreferredTLS12CipherSuites
 
 	info := backend.Info()
 	preferAES := (info.AlgMask & ((uint64(1) << zx279133sec.AlgAES128GCM) | (uint64(1) << zx279133sec.AlgAES256GCM))) != 0

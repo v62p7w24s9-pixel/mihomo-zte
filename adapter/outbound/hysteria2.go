@@ -198,11 +198,23 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		option.UdpMTU = 1200 - 3
 	}
 
+	initStreamRW := option.InitialStreamReceiveWindow
+	maxStreamRW := option.MaxStreamReceiveWindow
+	initConnRW := option.InitialConnectionReceiveWindow
+	maxConnRW := option.MaxConnectionReceiveWindow
+	if initStreamRW == 0 && maxStreamRW == 0 && initConnRW == 0 && maxConnRW == 0 {
+		// Prevent 8 MiB / 20 MiB sing-quic defaults from thrashing 56 MiB GOMEMLIMIT
+		// on 256-512 MiB embedded routers under multi-stream Hysteria2 downloads.
+		initStreamRW = 512 * 1024
+		maxStreamRW = 2 * 1024 * 1024
+		initConnRW = 1024 * 1024
+		maxConnRW = 4 * 1024 * 1024
+	}
 	quicConfig := &quic.Config{
-		InitialStreamReceiveWindow:     option.InitialStreamReceiveWindow,
-		MaxStreamReceiveWindow:         option.MaxStreamReceiveWindow,
-		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
-		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
+		InitialStreamReceiveWindow:     initStreamRW,
+		MaxStreamReceiveWindow:         maxStreamRW,
+		InitialConnectionReceiveWindow: initConnRW,
+		MaxConnectionReceiveWindow:     maxConnRW,
 	}
 
 	clientOptions := hysteria2.ClientOptions{

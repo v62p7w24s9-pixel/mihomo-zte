@@ -167,9 +167,17 @@ var (
 )
 
 // ProbeKTLSAvailable reports whether the running Linux kernel has CONFIG_TLS (net/tls ULP)
-// enabled. The result is cached after the first call.
+// enabled (either built-in CONFIG_TLS=y or loaded tls.ko module). The result is cached.
 func ProbeKTLSAvailable() bool {
 	ktlsProbeOnce.Do(func() {
+		if _, err := os.Stat("/proc/net/tls_stat"); err == nil {
+			ktlsAvailable = true
+			return
+		}
+		if _, err := os.Stat("/sys/module/tls"); err == nil {
+			ktlsAvailable = true
+			return
+		}
 		if data, err := os.ReadFile("/proc/sys/net/ipv4/tcp_available_ulp"); err == nil {
 			for _, f := range strings.Fields(string(data)) {
 				if f == "tls" {
@@ -178,19 +186,24 @@ func ProbeKTLSAvailable() bool {
 				}
 			}
 		}
-		fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
-		if err != nil {
-			return
+		for _, domain := range []int{syscall.AF_INET, syscall.AF_INET6} {
+			fd, err := syscall.Socket(domain, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+			if err != nil {
+				continue
+			}
+			ulpName := [4]byte{'t', 'l', 's', 0}
+			_, _, errno := syscall.Syscall6(syscall.SYS_SETSOCKOPT, uintptr(fd),
+				solTCP, tcpULP, uintptr(unsafe.Pointer(&ulpName[0])),
+				uintptr(len(ulpName)), 0)
+			runtime.KeepAlive(&ulpName)
+			_ = syscall.Close(fd)
+			// On Linux, tcp_set_ulp() checks ULP registration first: ENOENT means CONFIG_TLS
+			// is absent; ENOTCONN (or 0) means the "tls" ULP is registered in the kernel.
+			if errno == 0 || errno == syscall.ENOTCONN {
+				ktlsAvailable = true
+				return
+			}
 		}
-		defer syscall.Close(fd)
-		ulpName := [4]byte{'t', 'l', 's', 0}
-		_, _, errno := syscall.Syscall6(syscall.SYS_SETSOCKOPT, uintptr(fd),
-			solTCP, tcpULP, uintptr(unsafe.Pointer(&ulpName[0])),
-			uintptr(len(ulpName)), 0)
-		runtime.KeepAlive(&ulpName)
-		// On Linux, tcp_set_ulp() checks ULP registration first: ENOENT means CONFIG_TLS
-		// is absent; ENOTCONN (or 0) means the "tls" ULP is registered in the kernel.
-		ktlsAvailable = (errno == 0 || errno == syscall.ENOTCONN)
 	})
 	return ktlsAvailable
 }

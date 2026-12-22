@@ -34,6 +34,7 @@ type TLSConfig struct {
 	Reality           *tlsC.RealityConfig
 	TLSMirror         *tlsmirror.Config
 	TLSMirrorDialer   tlsmirror.EnrollmentDialer
+	AllowKTLSTX       bool
 }
 
 func (cfg *TLSConfig) ToStdConfig() (*tls.Config, error) {
@@ -131,7 +132,7 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 		if err != nil {
 			return nil, err
 		}
-		return zx279133sec.UpgradeTLSConn(tlsConn), nil
+		return zx279133sec.UpgradeTLSConnWithKTLS(tlsConn, cfg.AllowKTLSTX && cfg.Reality == nil), nil
 	}
 	if cfg.Reality != nil {
 		return nil, errors.New("REALITY is based on uTLS, please set a client-fingerprint")
@@ -148,5 +149,5 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 	if err != nil {
 		return tlsConn, err
 	}
-	return zx279133sec.UpgradeTLSConn(tlsConn), nil
+	return zx279133sec.UpgradeTLSConnWithKTLS(tlsConn, cfg.AllowKTLSTX), nil
 }

@@ -30,6 +30,7 @@ import (
 	"github.com/metacubex/sing-vmess/packetaddr"
 	M "github.com/metacubex/sing/common/metadata"
 	"github.com/metacubex/tls"
+	"zte/zx279133sec"
 )
 
 var ErrUDPRemoteAddrMismatch = errors.New("udp packet dropped due to mismatched remote address")
@@ -339,6 +340,8 @@ func (v *Vmess) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 	}
 	if err != nil {
 		conn = nil
+	} else if conn != nil && metadata.NetWork != C.UDP {
+		conn = zx279133sec.WrapVMessConn(conn)
 	}
 	return
 }
@@ -363,6 +366,13 @@ func (v *Vmess) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (ne
 			NextProtos:        v.option.ALPN,
 			TLSMirror:         v.option.TLSMirrorOpts.Build(),
 			TLSMirrorDialer:   proxydialer.New(v, false).DialContext,
+			AllowKTLSTX: !isH2 &&
+				(v.option.Network == "" || v.option.Network == "tcp") &&
+				v.shadowTLSConfig == nil &&
+				v.restlsConfig == nil &&
+				v.jlsConfig == nil &&
+				v.realityConfig == nil &&
+				v.option.TLSMirrorOpts.PrimaryKey == "",
 		}
 
 		if isH2 {

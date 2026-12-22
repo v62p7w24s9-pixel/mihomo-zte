@@ -16,6 +16,8 @@ import (
 	"github.com/metacubex/mihomo/component/keepalive"
 	"github.com/metacubex/mihomo/component/mptcp"
 	"github.com/metacubex/mihomo/component/resolver"
+
+	"zte/zx279133sec"
 )
 
 const (
@@ -150,7 +152,11 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 		_netDialer := *netDialer.(*net.Dialer)
 		netDialer = &_netDialer // make a copy
 	default:
-		return netDialer.DialContext(ctx, network, address)
+		conn, err := netDialer.DialContext(ctx, network, address)
+		if err == nil && conn != nil {
+			zx279133sec.StampOuterConnFromContext(ctx, conn, destination.Is6())
+		}
+		return conn, err
 	}
 
 	dialer := netDialer.(*net.Dialer)
@@ -184,11 +190,19 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 			bindMarkToDialer(opt.routingMark, dialer, network, destination)
 		}
 		if opt.tfo && !DisableTFO {
-			return dialTFO(ctx, *dialer, network, address)
+			conn, err := dialTFO(ctx, *dialer, network, address)
+			if err == nil && conn != nil {
+				zx279133sec.StampOuterConnFromContext(ctx, conn, destination.Is6())
+			}
+			return conn, err
 		}
 	}
 
-	return dialer.DialContext(ctx, network, address)
+	conn, err := dialer.DialContext(ctx, network, address)
+	if err == nil && conn != nil {
+		zx279133sec.StampOuterConnFromContext(ctx, conn, destination.Is6())
+	}
+	return conn, err
 }
 
 func ICMPControl(destination netip.Addr) func(network, address string, conn syscall.RawConn) error {

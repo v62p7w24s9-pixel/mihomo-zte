@@ -6,6 +6,7 @@ package zx279133sec
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"math/bits"
 	"os"
 	"runtime"
 	"sync"
@@ -27,8 +28,8 @@ type Device struct {
 	fd              int
 	arena           []byte
 	info            Info
-	slotPool        chan uint32
-	slotUsed        []atomic.Bool
+	numSlots        uint32
+	slotFree        atomic.Uint64
 	state           atomic.Uint64
 	noSubmitOne     atomic.Bool
 	lastGCRetryNano atomic.Int64
@@ -103,20 +104,28 @@ func OpenDevice(arenaBytes uint32) (*Device, error) {
 	}
 
 	numSlots := info.ArenaSize / info.SlotSize
-	pool := make(chan uint32, numSlots)
-	for i := uint32(0); i < numSlots; i++ {
-		pool <- i * info.SlotSize
+	if numSlots > 64 {
+		numSlots = 64
+	}
+	var freeMask uint64
+	if numSlots == 64 {
+		freeMask = ^uint64(0)
+	} else {
+		freeMask = (uint64(1) << numSlots) - 1
 	}
 
 	d := &Device{
 		fd:       fd,
 		arena:    arena,
 		info:     info,
-		slotPool: pool,
-		slotUsed: make([]atomic.Bool, numSlots),
+		numSlots: numSlots,
 		drained:  make(chan struct{}),
 	}
-	if !BatchDisabledByEnv() {
+	d.slotFree.Store(freeMask)
+	// Direct parallel SubmitOne avoids single-inflight batchCoalescer mutex+chan
+	// serialization (+12% to +51% throughput with spin_us=150/coal=1 on 1Q-Mux).
+	// Keep batchCoalescer opt-in via MIHOMO_FORCE_HW_SEC_BATCH=1.
+	if isEnvTrue("MIHOMO_FORCE_HW_SEC_BATCH") && !BatchDisabledByEnv() {
 		maxB := int(numSlots)
 		if maxB > MaxBatch {
 			maxB = MaxBatch
@@ -190,29 +199,41 @@ func (d *Device) TryAcquireSlot() (slotOff uint32, slotBuf []byte, ok bool) {
 	if !d.acquireRef() {
 		return 0, nil, false
 	}
-	select {
-	case slotOff = <-d.slotPool:
-		idx := slotOff / d.info.SlotSize
-		d.slotUsed[idx].Store(true)
-		return slotOff, d.arena[slotOff : slotOff+d.info.SlotSize], true
-	default:
-		d.releaseRef()
-		return 0, nil, false
+	for {
+		free := d.slotFree.Load()
+		if free == 0 {
+			d.releaseRef()
+			return 0, nil, false
+		}
+		idx := uint32(bits.TrailingZeros64(free))
+		if d.slotFree.CompareAndSwap(free, free&^(uint64(1)<<idx)) {
+			slotOff = idx * d.info.SlotSize
+			return slotOff, d.arena[slotOff : slotOff+d.info.SlotSize], true
+		}
 	}
 }
 
 // ReleaseSlot returns a slot previously borrowed via TryAcquireSlot back to
-// the lock-free pool. Invalid offsets or duplicate releases are safely ignored.
+// the lock-free bitmask pool. Invalid offsets or duplicate releases are ignored.
 func (d *Device) ReleaseSlot(slotOff uint32) {
 	if d == nil || d.info.SlotSize == 0 || slotOff%d.info.SlotSize != 0 {
 		return
 	}
 	idx := slotOff / d.info.SlotSize
-	if int(idx) >= len(d.slotUsed) || !d.slotUsed[idx].CompareAndSwap(true, false) {
+	if idx >= d.numSlots {
 		return
 	}
-	d.slotPool <- slotOff
-	d.releaseRef()
+	bit := uint64(1) << idx
+	for {
+		free := d.slotFree.Load()
+		if free&bit != 0 {
+			return
+		}
+		if d.slotFree.CompareAndSwap(free, free|bit) {
+			d.releaseRef()
+			return
+		}
+	}
 }
 
 // AllocSession installs a hardware-resident cipher/HMAC key on dedicated SEC queue.
@@ -376,6 +397,8 @@ type hwGCM struct {
 	sw         cipher.AEAD
 	sessID     uint32
 	minHWBytes int
+	rawKey     []byte
+	large      gcmLargeHelper
 	closed     atomic.Bool
 }
 
@@ -422,11 +445,13 @@ func NewAESGCMWithThreshold(key []byte, minHWBytes int) (cipher.AEAD, error) {
 		return sw, nil
 	}
 
+	keyCopy := append([]byte(nil), key...)
 	g := &hwGCM{
 		dev:        dev,
 		sw:         sw,
 		sessID:     sid,
 		minHWBytes: RecommendedMinHWBytes(dev.info.QueueID, minHWBytes),
+		rawKey:     keyCopy,
 	}
 	runtime.SetFinalizer(g, (*hwGCM).finalize)
 	return g, nil
@@ -442,6 +467,8 @@ func (g *hwGCM) Close() error {
 		return nil
 	}
 	runtime.SetFinalizer(g, nil)
+	g.large.close(g.dev)
+	clear(g.rawKey)
 	return g.dev.FreeSession(g.sessID)
 }
 
@@ -463,9 +490,16 @@ func (g *hwGCM) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 		sdkStats.aesGCM.tx.recordSW(pLen, FallbackShortPayload)
 		return g.sw.Seal(dst, nonce, plaintext, additionalData)
 	}
+	dataRel := uint32(0)
+	if aLen > 0 {
+		dataRel = maxInlineAAD
+	}
 	if pLen > MaxDataLen || aLen > maxInlineAAD ||
-		uint32(maxInlineAAD+outLen) > g.dev.info.SlotSize ||
+		dataRel+uint32(outLen) > g.dev.info.SlotSize ||
 		aLen+outLen > MaxDataLen {
+		if ret, ok := g.sealLargeHW(dst, nonce, plaintext, additionalData); ok {
+			return ret
+		}
 		sdkStats.aesGCM.tx.recordSW(pLen, FallbackOversize)
 		return g.sw.Seal(dst, nonce, plaintext, additionalData)
 	}
@@ -481,18 +515,18 @@ func (g *hwGCM) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 		return g.sw.Seal(dst, nonce, plaintext, additionalData)
 	}
 
+	var op Op
 	if aLen > 0 {
 		copy(slotBuf[:aLen], additionalData)
+		op.AADOff = slotOff
 	}
-	copy(slotBuf[maxInlineAAD:maxInlineAAD+pLen], plaintext)
+	copy(slotBuf[dataRel:dataRel+uint32(pLen)], plaintext)
 
-	var op Op
 	op.SessID = g.sessID
 	op.Dir = DirEncrypt
 	op.TagLen = gcmTagSize
 	op.AADLen = uint16(aLen)
-	op.AADOff = slotOff
-	op.DataOff = slotOff + maxInlineAAD
+	op.DataOff = slotOff + dataRel
 	op.PayloadLen = uint32(pLen)
 	copy(op.IV[:12], nonce)
 
@@ -503,7 +537,7 @@ func (g *hwGCM) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 		return g.sw.Seal(dst, nonce, plaintext, additionalData)
 	}
 
-	copy(out, slotBuf[maxInlineAAD:maxInlineAAD+outLen])
+	copy(out, slotBuf[dataRel:dataRel+uint32(outLen)])
 	g.dev.ReleaseSlot(slotOff)
 	sdkStats.aesGCM.tx.recordHW(pLen)
 	return ret
@@ -526,9 +560,16 @@ func (g *hwGCM) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, err
 		sdkStats.aesGCM.rx.recordSW(pLen, FallbackShortPayload)
 		return g.sw.Open(dst, nonce, ciphertext, additionalData)
 	}
+	dataRel := uint32(0)
+	if aLen > 0 {
+		dataRel = maxInlineAAD
+	}
 	if pLen > MaxDataLen || aLen > maxInlineAAD ||
-		uint32(maxInlineAAD+len(ciphertext)) > g.dev.info.SlotSize ||
+		dataRel+uint32(len(ciphertext)) > g.dev.info.SlotSize ||
 		aLen+len(ciphertext) > MaxDataLen {
+		if ret, handled, err := g.openLargeHW(dst, nonce, ciphertext, additionalData); handled {
+			return ret, err
+		}
 		sdkStats.aesGCM.rx.recordSW(pLen, FallbackOversize)
 		return g.sw.Open(dst, nonce, ciphertext, additionalData)
 	}
@@ -545,18 +586,18 @@ func (g *hwGCM) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, err
 		return g.sw.Open(dst, nonce, ciphertext, additionalData)
 	}
 
+	var op Op
 	if aLen > 0 {
 		copy(slotBuf[:aLen], additionalData)
+		op.AADOff = slotOff
 	}
-	copy(slotBuf[maxInlineAAD:maxInlineAAD+len(ciphertext)], ciphertext)
+	copy(slotBuf[dataRel:dataRel+uint32(len(ciphertext))], ciphertext)
 
-	var op Op
 	op.SessID = g.sessID
 	op.Dir = DirDecrypt
 	op.TagLen = gcmTagSize
 	op.AADLen = uint16(aLen)
-	op.AADOff = slotOff
-	op.DataOff = slotOff + maxInlineAAD
+	op.DataOff = slotOff + dataRel
 	op.PayloadLen = uint32(pLen)
 	copy(op.IV[:12], nonce)
 
@@ -574,7 +615,7 @@ func (g *hwGCM) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, err
 	}
 
 	ret, out := sliceForAppend(dst, pLen)
-	copy(out, slotBuf[maxInlineAAD:maxInlineAAD+pLen])
+	copy(out, slotBuf[dataRel:dataRel+uint32(pLen)])
 	g.dev.ReleaseSlot(slotOff)
 	sdkStats.aesGCM.rx.recordHW(pLen)
 	return ret, nil

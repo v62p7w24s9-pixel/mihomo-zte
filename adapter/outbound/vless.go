@@ -321,6 +321,14 @@ func (v *Vless) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (ne
 			JLS:               v.jlsConfig,
 			Reality:           v.realityConfig,
 			NextProtos:        v.option.ALPN,
+			AllowKTLSTX: !isH2 &&
+				(v.option.Network == "" || v.option.Network == "tcp") &&
+				v.option.Flow == "" &&
+				v.encryption == nil &&
+				v.shadowTLSConfig == nil &&
+				v.restlsConfig == nil &&
+				v.jlsConfig == nil &&
+				v.realityConfig == nil,
 		}
 
 		if isH2 {

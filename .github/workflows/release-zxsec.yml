@@ -75,7 +75,7 @@ jobs:
 
       - name: Run ZXSEC & transport race tests
         run: |
-          go test -race -count=1 -run 'TestZXSec' ./hub ./hub/route
+          go test -race -count=1 -ldflags "-checklinkname=0" -run 'TestZXSec' ./hub ./hub/route
           go test -race -count=1 \
             ./component/ca \
             ./transport/vless/encryption \
@@ -163,7 +163,7 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
             -trimpath \
             -tags "with_gvisor" \
-            -ldflags "-s -w -buildid= -X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILD_TIME}'" \
+            -ldflags "-checklinkname=0 -s -w -buildid= -X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILD_TIME}'" \
             -o "${RAW_BIN}" \
             .
 

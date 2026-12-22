@@ -201,10 +201,10 @@ func TestAES192AndAdaptiveTuning(t *testing.T) {
 
 	// ZX279133S PD0 single-queue (QueueID==0) vs PD1..PD3 multi-queue threshold.
 	if got := RecommendedMinHWBytes(0, 0); got != SingleQueueMinHWBytes {
-		t.Fatalf("expected 512B for QueueID=0, got %d", got)
+		t.Fatalf("expected %dB for QueueID=0, got %d", SingleQueueMinHWBytes, got)
 	}
 	if got := RecommendedMinHWBytes(1, 0); got != DefaultMinHWBytes {
-		t.Fatalf("expected 256B for QueueID=1, got %d", got)
+		t.Fatalf("expected %dB for QueueID=1, got %d", DefaultMinHWBytes, got)
 	}
 	if got := RecommendedMinHWBytes(0, 1024); got != 1024 {
 		t.Fatalf("expected explicit threshold 1024, got %d", got)

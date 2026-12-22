@@ -1,0 +1,353 @@
+//go:build linux
+
+// SPDX-License-Identifier: MIT
+package zx279133sec
+
+import (
+	"crypto/cipher"
+	"io"
+	"runtime"
+	"syscall"
+	"unsafe"
+)
+
+func unwrapHWGCM(a cipher.AEAD) *hwGCM {
+	for i := 0; i < 4 && a != nil; i++ {
+		if hw, ok := a.(*hwGCM); ok {
+			return hw
+		}
+		if u, ok := a.(interface{ UnwrapAEAD() cipher.AEAD }); ok {
+			next := u.UnwrapAEAD()
+			if next == a {
+				break
+			}
+			a = next
+			continue
+		}
+		break
+	}
+	return nil
+}
+
+func (w *SSArenaWriter) writeChunksPlatform(nonce []byte, src []byte, dst io.Writer, dstRaw syscall.RawConn) (int, error) {
+	hw := unwrapHWGCM(w.aead)
+	if hw == nil || hw.closed.Load() || hw.dev == nil {
+		return w.writeChunksSoftware(nonce, src, dst)
+	}
+
+	written := 0
+	var frames [ssMaxTxBatchChunks][]byte
+
+	for len(src) > 0 {
+		slotOff, slotBuf, acquired := hw.dev.TryAcquireSlot()
+		if !acquired {
+			n, err := w.writeChunksSoftware(nonce, src, dst)
+			return written + n, err
+		}
+
+		released := false
+		release := func() {
+			if !released {
+				released = true
+				hw.dev.ReleaseSlot(slotOff)
+			}
+		}
+
+		consumed, nFrames, err := ssWriteSlotBatch(
+			hw.sessID,
+			nonce,
+			w.maxChunk,
+			src,
+			slotOff,
+			slotBuf,
+			func(off uint32, _ []byte, count int) error {
+				_, subErr := hw.dev.SubmitArenaBatch(off, uint32(count))
+				return subErr
+			},
+			true,
+			&frames,
+		)
+		if err != nil {
+			release()
+			// Nonce was untouched by ssWriteSlotBatch on failure; seamlessly fall back.
+			n, swErr := w.writeChunksSoftware(nonce, src, dst)
+			return written + n, swErr
+		}
+
+		if err := w.writeFramesFromArena(dst, dstRaw, frames[:nFrames], release); err != nil {
+			release()
+			return written, err
+		}
+		release()
+		written += consumed
+		src = src[consumed:]
+	}
+	return written, nil
+}
+
+// writeFramesFromArena writes 1..3 encrypted frames directly from the Arena via
+// non-blocking writev on dstRaw. If the peer socket is backpressured (EAGAIN or
+// short write), it copies only the unsent remainder out and releases the Arena
+// slot immediately before performing a blocking dst.Write.
+func (w *SSArenaWriter) writeFramesFromArena(dst io.Writer, dstRaw syscall.RawConn, frames [][]byte, release func()) error {
+	if dstRaw == nil {
+		for _, f := range frames {
+			if _, err := dst.Write(f); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	var iovs [ssMaxTxBatchChunks]syscall.Iovec
+	total := 0
+	for i, f := range frames {
+		if len(f) == 0 {
+			continue
+		}
+		iovs[i].Base = &f[0]
+		iovs[i].Len = uint64(len(f))
+		total += len(f)
+	}
+	if total == 0 {
+		return nil
+	}
+
+	var sent int
+	var werr error
+	ctrlErr := dstRaw.Control(func(fd uintptr) {
+		for {
+			r1, _, errno := syscall.Syscall(
+				syscall.SYS_WRITEV,
+				fd,
+				uintptr(unsafe.Pointer(&iovs[0])),
+				uintptr(len(frames)),
+			)
+			if errno == syscall.EINTR {
+				continue
+			}
+			if errno == 0 {
+				sent = int(r1)
+			} else if errno != syscall.EAGAIN && errno != syscall.EWOULDBLOCK {
+				werr = errno
+			}
+			return
+		}
+	})
+	runtime.KeepAlive(frames)
+	runtime.KeepAlive(&iovs)
+
+	if ctrlErr != nil {
+		return ctrlErr
+	}
+	if werr != nil {
+		return werr
+	}
+	if sent >= total {
+		return nil
+	}
+
+	// Partial write or EAGAIN: copy unsent tail out and release Arena slot immediately.
+	remLen := total - sent
+	if cap(w.overflow) < remLen {
+		w.overflow = make([]byte, remLen)
+	}
+	tail := w.overflow[:0]
+	skip := sent
+	for _, f := range frames {
+		if skip >= len(f) {
+			skip -= len(f)
+			continue
+		}
+		tail = append(tail, f[skip:]...)
+		skip = 0
+	}
+	release()
+	_, err := dst.Write(tail)
+	return err
+}
+
+func (r *SSArenaReader) readIntoPlatform(nonce []byte, dst []byte, src io.Reader, srcRaw syscall.RawConn) (int, error) {
+	hw := unwrapHWGCM(r.aead)
+	if hw == nil || hw.closed.Load() || hw.dev == nil {
+		return r.readIntoSoftware(nonce, dst, src)
+	}
+
+	slotCap := int(hw.dev.info.SlotSize) - ssRxDataBase
+	if slotCap <= ssHdrLen+gcmTagSize {
+		return r.readIntoSoftware(nonce, dst, src)
+	}
+
+	submitFn := func(off uint32, _ []byte, count int) error {
+		_, err := hw.dev.SubmitArenaBatch(off, uint32(count))
+		return err
+	}
+
+	for {
+		// If next frame exceeds hardware MaxDataLen or single 64 KiB Arena slot, use standard/large path.
+		if r.hasPendingLen && (r.pendingLen+gcmTagSize > MaxDataLen || r.pendingLen+gcmTagSize > slotCap) {
+			return r.readIntoSoftware(nonce, dst, src)
+		}
+
+		want := r.computeReadTarget(len(dst), slotCap)
+		if r.hasPendingLen && want < r.pendingLen+gcmTagSize {
+			want = r.pendingLen + gcmTagSize
+		}
+
+		// Case 1: rxStash already holds enough data for at least one header/frame.
+		if r.hasCompleteWork() {
+			slotOff, slotBuf, acquired := hw.dev.TryAcquireSlot()
+			if !acquired {
+				return r.readIntoSoftware(nonce, dst, src)
+			}
+			total := copy(slotBuf[ssRxDataBase:], r.rxStash)
+			r.rxStash = r.rxStash[:0]
+
+			// Opportunistically top-up already-ready socket bytes without blocking.
+			if srcRaw != nil && total < want {
+				topMax := want - total
+				_ = srcRaw.Control(func(fd uintptr) {
+					for {
+						r1, _, errno := syscall.Syscall(
+							syscall.SYS_READ,
+							fd,
+							uintptr(unsafe.Pointer(&slotBuf[ssRxDataBase+total])),
+							uintptr(topMax),
+						)
+						if errno == syscall.EINTR {
+							continue
+						}
+						if errno == 0 && r1 > 0 {
+							total += int(r1)
+						}
+						return
+					}
+				})
+				runtime.KeepAlive(slotBuf)
+			}
+
+			outN, err := r.decodeSlotFrames(hw.sessID, hw.sw, nonce, dst, slotOff, slotBuf, total, submitFn, true)
+			hw.dev.ReleaseSlot(slotOff)
+			if outN > 0 || err != nil {
+				return outN, err
+			}
+			continue
+		}
+
+		// Case 2: Need more bytes from the network. Never hold an Arena slot while parked.
+		if srcRaw != nil {
+			stashLen := len(r.rxStash)
+			maxRead := want - stashLen
+			if maxRead < 1 {
+				maxRead = slotCap - stashLen
+			}
+			if maxRead < 1 {
+				return r.readIntoSoftware(nonce, dst, src)
+			}
+
+			var slotOff uint32
+			var slotBuf []byte
+			var total int
+			var readErr error
+			var slotBusy bool
+
+			rcErr := srcRaw.Read(func(fd uintptr) bool {
+				sOff, sBuf, acquired := hw.dev.TryAcquireSlot()
+				if !acquired {
+					slotBusy = true
+					return true
+				}
+				if stashLen > 0 {
+					copy(sBuf[ssRxDataBase:ssRxDataBase+stashLen], r.rxStash)
+				}
+				for {
+					r1, _, errno := syscall.Syscall(
+						syscall.SYS_READ,
+						fd,
+						uintptr(unsafe.Pointer(&sBuf[ssRxDataBase+stashLen])),
+						uintptr(maxRead),
+					)
+					if errno == syscall.EINTR {
+						continue
+					}
+					if errno == syscall.EAGAIN || errno == syscall.EWOULDBLOCK {
+						hw.dev.ReleaseSlot(sOff)
+						return false
+					}
+					if errno != 0 {
+						hw.dev.ReleaseSlot(sOff)
+						readErr = errno
+						return true
+					}
+					if r1 == 0 {
+						hw.dev.ReleaseSlot(sOff)
+						if stashLen > 0 || r.hasPendingLen {
+							readErr = io.ErrUnexpectedEOF
+						} else {
+							readErr = io.EOF
+						}
+						return true
+					}
+					slotOff = sOff
+					slotBuf = sBuf
+					total = stashLen + int(r1)
+					return true
+				}
+			})
+
+			if slotBusy {
+				return r.readIntoSoftware(nonce, dst, src)
+			}
+			if rcErr != nil {
+				return 0, rcErr
+			}
+			if readErr != nil {
+				return 0, readErr
+			}
+
+			r.rxStash = r.rxStash[:0]
+			outN, err := r.decodeSlotFrames(hw.sessID, hw.sw, nonce, dst, slotOff, slotBuf, total, submitFn, true)
+			hw.dev.ReleaseSlot(slotOff)
+			if outN > 0 || err != nil {
+				return outN, err
+			}
+			continue
+		}
+
+		// Case 3: src is not a syscall.Conn (e.g. non-TCP wrapper): read outside slot first.
+		stashLen := len(r.rxStash)
+		maxRead := want - stashLen
+		if maxRead < 1 {
+			maxRead = slotCap - stashLen
+		}
+		if cap(r.swBuf) < maxRead {
+			r.swBuf = make([]byte, maxRead)
+		}
+		n, rerr := src.Read(r.swBuf[:maxRead])
+		if n == 0 {
+			if rerr == io.EOF && (stashLen > 0 || r.hasPendingLen) {
+				return 0, io.ErrUnexpectedEOF
+			}
+			return 0, rerr
+		}
+		slotOff, slotBuf, acquired := hw.dev.TryAcquireSlot()
+		if !acquired {
+			r.rxStash = append(r.rxStash, r.swBuf[:n]...)
+			return r.readIntoSoftware(nonce, dst, src)
+		}
+		total := copy(slotBuf[ssRxDataBase:], r.rxStash)
+		total += copy(slotBuf[ssRxDataBase+total:], r.swBuf[:n])
+		r.rxStash = r.rxStash[:0]
+		outN, err := r.decodeSlotFrames(hw.sessID, hw.sw, nonce, dst, slotOff, slotBuf, total, submitFn, true)
+		hw.dev.ReleaseSlot(slotOff)
+		if outN > 0 || err != nil {
+			return outN, err
+		}
+		if rerr != nil {
+			if rerr == io.EOF && (len(r.rxStash) > 0 || r.hasPendingLen) {
+				return 0, io.ErrUnexpectedEOF
+			}
+			return 0, rerr
+		}
+	}
+}

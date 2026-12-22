@@ -168,6 +168,7 @@ func (t *Trojan) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.
 			Restls:            t.restlsConfig,
 			JLS:               t.jlsConfig,
 			Reality:           t.realityConfig,
+			AllowKTLSTX:       !t.option.SSOpts.Enabled && t.shadowTLSConfig == nil && t.restlsConfig == nil && t.jlsConfig == nil && t.realityConfig == nil,
 		})
 	}
 	if err != nil {

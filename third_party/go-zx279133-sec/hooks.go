@@ -6,23 +6,28 @@ import (
 	"hash"
 	"io"
 	"net"
+	"net/netip"
 	"time"
 )
 
 // Registered optional protocol-layer accelerators (populated when hub ZXSEC is linked).
 var (
-	OnApplyConfigHook        func(tunEnabled bool, tunDevice string)
-	UpgradeTLSConnHook       func(conn net.Conn) net.Conn
-	ReleaseTLSSessionHook    func(conn net.Conn, dir KTLSDir) bool
-	WrapSSMethodHook         func(cipherName string, password string, timeFunc func() time.Time, fallback any) any
-	NewAESGCMHook            func(key []byte) (cipher.AEAD, error)
-	NewAESCCMHook            func(key []byte, tagSize int) (cipher.AEAD, error)
-	NewAESCTRHook            func(key, iv []byte) (cipher.Stream, error)
-	NewAESCBCHook            func(key, iv []byte, decrypt bool) (CBCMode, error)
-	NewHMACSHA256Hook        func(key []byte) (hash.Hash, error)
-	HardwareAESPreferredHook func() bool
-	TelemetrySnapshotHook    func() any
-	ResetTelemetryHook       func()
+	OnApplyConfigHook              func(tunEnabled bool, tunDevice string)
+	UpgradeTLSConnHook             func(conn net.Conn) net.Conn
+	UpgradeTLSConnKTLSHook         func(conn net.Conn, allowKTLSTX bool) net.Conn
+	WrapVMessConnHook              func(conn net.Conn) net.Conn
+	ReleaseTLSSessionHook          func(conn net.Conn, dir KTLSDir) bool
+	WrapSSMethodHook               func(cipherName string, password string, timeFunc func() time.Time, fallback any) any
+	NewAESGCMHook                  func(key []byte) (cipher.AEAD, error)
+	NewAESCCMHook                  func(key []byte, tagSize int) (cipher.AEAD, error)
+	NewAESCTRHook                  func(key, iv []byte) (cipher.Stream, error)
+	NewAESCBCHook                  func(key, iv []byte, decrypt bool) (CBCMode, error)
+	NewHMACSHA256Hook              func(key []byte) (hash.Hash, error)
+	HardwareAESPreferredHook       func() bool
+	PreferredTLS12CipherSuitesHook func() []uint16
+	RecordDirectFlowHook           func(inboundType string, isFakeIP bool, outboundChainLen int, isDestScoped bool, addrs ...netip.Addr)
+	TelemetrySnapshotHook          func() any
+	ResetTelemetryHook             func()
 )
 
 // FastNewAESGCM invokes any registered tracked SEC AEAD constructor, or DefaultDevice NewAESGCM.
@@ -31,6 +36,14 @@ func FastNewAESGCM(key []byte) (cipher.AEAD, error) {
 		return NewAESGCMHook(key)
 	}
 	return NewAESGCM(key)
+}
+
+// WrapVMessConn lazily upgrades sing-vmess AES-GCM AEADs when hub ZXSEC is linked.
+func WrapVMessConn(conn net.Conn) net.Conn {
+	if WrapVMessConnHook != nil && conn != nil {
+		return WrapVMessConnHook(conn)
+	}
+	return conn
 }
 
 // FastNewAESCCM invokes any registered tracked SEC AES-128-CCM constructor, or NewAESCCM.
@@ -113,6 +126,19 @@ func UpgradeTLSConn(conn net.Conn) net.Conn {
 	return conn
 }
 
+// UpgradeTLSConnWithKTLS upgrades a handshaked bare-TCP TLS 1.3 connection to
+// kernel SOL_TLS TX (BTTL SEC PD0 + splice) + userspace PD1 RX when allowKTLSTX
+// is true and all safety invariants pass, falling back transparently to UpgradeTLSConn.
+func UpgradeTLSConnWithKTLS(conn net.Conn, allowKTLSTX bool) net.Conn {
+	if conn == nil {
+		return nil
+	}
+	if allowKTLSTX && UpgradeTLSConnKTLSHook != nil {
+		return UpgradeTLSConnKTLSHook(conn, true)
+	}
+	return UpgradeTLSConn(conn)
+}
+
 // ReleaseTLSSession proactively releases a hardware TLS session slot for a direction
 // (e.g. when VLESS XTLS-Vision transitions into direct raw-TCP splice).
 // Passing dir == 0 releases both TX and RX sessions.
@@ -130,6 +156,23 @@ func HardwareAESPreferred() bool {
 		return HardwareAESPreferredHook()
 	}
 	return false
+}
+
+// PreferredTLS12CipherSuites returns the hardware-prioritized TLS 1.2 cipher suite list
+// when registered, or nil otherwise.
+func PreferredTLS12CipherSuites() []uint16 {
+	if PreferredTLS12CipherSuitesHook != nil {
+		return PreferredTLS12CipherSuitesHook()
+	}
+	return nil
+}
+
+// RecordDirectFlow notifies any registered dynamic DIRECT offload manager of a
+// verified destination-scoped DIRECT Real-IP flow.
+func RecordDirectFlow(inboundType string, isFakeIP bool, outboundChainLen int, isDestScoped bool, addrs ...netip.Addr) {
+	if RecordDirectFlowHook != nil && len(addrs) > 0 {
+		RecordDirectFlowHook(inboundType, isFakeIP, outboundChainLen, isDestScoped, addrs...)
+	}
 }
 
 // GetTelemetrySnapshot returns the combined hub + SDK telemetry snapshot when wired,

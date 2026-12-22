@@ -30,6 +30,8 @@ import (
 	"github.com/metacubex/mihomo/tunnel/statistic"
 
 	"golang.org/x/exp/slices"
+
+	"zte/zx279133sec"
 )
 
 const (
@@ -448,6 +450,8 @@ func handleUDPConn(packet C.PacketAdapter) {
 	if !loaded {
 		dial := func() (C.PacketConn, C.WriteBackProxy, error) {
 			originMetadata := metadata  // save origin metadata
+			originDstIP := originMetadata.DstIP
+			wasFakeIP := resolver.IsFakeIP(originDstIP)
 			metadata = metadata.Clone() // don't modify PacketAdapter's metadata
 
 			if err := sender.DoSniff(metadata); err != nil {
@@ -464,8 +468,10 @@ func handleUDPConn(packet C.PacketAdapter) {
 			}
 
 			dialMetadata := metadata.Pure()
+			isDirect := proxy != nil && proxy.Type() == C.Direct
 			ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
 			defer cancel()
+			ctx = zx279133sec.WithFlowQoSContext(ctx, metadata.DSCP, true, dialMetadata.DstPort, isDirect)
 			rawPc, err := retry(ctx, func(ctx context.Context) (C.PacketConn, error) {
 				return proxy.ListenPacketContext(ctx, dialMetadata)
 			}, func(err error) {
@@ -473,6 +479,16 @@ func handleUDPConn(packet C.PacketAdapter) {
 			})
 			if err != nil {
 				return nil, nil, err
+			}
+			if isDirect && strings.EqualFold(proxy.Name(), "DIRECT") {
+				zx279133sec.RecordDirectFlow(
+					metadata.Type.String(),
+					wasFakeIP || metadata.DNSMode == C.DNSFakeIP,
+					len(rawPc.Chains()),
+					isDestinationScopedMihomoRule(metadata, rule),
+					originDstIP,
+					dialMetadata.DstIP,
+				)
 			}
 			logMetadata(metadata, rule, rawPc)
 
@@ -515,6 +531,8 @@ func handleTCPConn(connCtx C.ConnContext) {
 		return
 	}
 	fixMetadata(metadata) // fix some metadata not set via metadata.SetRemoteAddr or metadata.SetRemoteAddress
+	originDstIP := metadata.DstIP
+	wasFakeIP := resolver.IsFakeIP(originDstIP)
 
 	preHandleFailed := false
 	if err := preHandleMetadata(metadata); err != nil {
@@ -571,8 +589,10 @@ func handleTCPConn(connCtx C.ConnContext) {
 	var peekBytes []byte
 	var peekLen int
 
+	isDirect := proxy != nil && proxy.Type() == C.Direct
 	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
 	defer cancel()
+	ctx = zx279133sec.WithFlowQoSContext(ctx, metadata.DSCP, false, dialMetadata.DstPort, isDirect)
 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
 		if err != nil {
@@ -609,6 +629,23 @@ func handleTCPConn(connCtx C.ConnContext) {
 	})
 	if err != nil {
 		return
+	}
+	if isDirect && strings.EqualFold(proxy.Name(), "DIRECT") {
+		var dialedIP netip.Addr
+		if rAddr := remoteConn.RemoteAddr(); rAddr != nil {
+			if ap, ok := rAddr.(interface{ AddrPort() netip.AddrPort }); ok && ap.AddrPort().IsValid() {
+				dialedIP = ap.AddrPort().Addr().Unmap()
+			}
+		}
+		zx279133sec.RecordDirectFlow(
+			metadata.Type.String(),
+			wasFakeIP || metadata.DNSMode == C.DNSFakeIP,
+			len(remoteConn.Chains()),
+			isDestinationScopedMihomoRule(metadata, rule),
+			originDstIP,
+			dialMetadata.DstIP,
+			dialedIP,
+		)
 	}
 	logMetadata(metadata, rule, remoteConn)
 
@@ -734,6 +771,38 @@ func shouldStopRetry(err error) bool {
 		return true
 	}
 	return false
+}
+
+func isDestinationScopedMihomoRule(m *C.Metadata, rule C.Rule) bool {
+	if m == nil || mode != Rule || m.SpecialProxy != "" || m.SpecialRules != "" {
+		return false
+	}
+	for rule != nil {
+		rw, ok := rule.(C.RuleWrapper)
+		if !ok || rw == nil {
+			break
+		}
+		rule = rw.Unwrap()
+	}
+	if rule == nil {
+		return true
+	}
+	switch rule.RuleType() {
+	case C.Domain, C.DomainSuffix, C.DomainKeyword, C.DomainRegex, C.DomainWildcard,
+		C.GEOSITE, C.GEOIP, C.IPASN, C.IPCIDR, C.IPSuffix, C.MATCH:
+		return true
+	case C.RuleSet:
+		configMux.RLock()
+		rp := ruleProviders[rule.Payload()]
+		configMux.RUnlock()
+		if rp == nil {
+			return false
+		}
+		beh := rp.Behavior()
+		return beh == P.Domain || beh == P.IPCIDR
+	default:
+		return false
+	}
 }
 
 func retry[T any](ctx context.Context, ft func(context.Context) (T, error), fe func(err error)) (t T, err error) {

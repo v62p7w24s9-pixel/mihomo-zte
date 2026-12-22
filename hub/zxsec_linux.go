@@ -204,3 +204,11 @@ func syncNPUTunDeviceIoctl(cmd string) error {
 	}
 	return nil
 }
+
+func readSystemMemTotalKiB() uint64 {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	return parseProcMemTotalKiB(string(data))
+}

@@ -560,8 +560,8 @@ func TestZXSecAES192AndPD0Threshold(t *testing.T) {
 	}
 
 	var nonce [12]byte
-	smallMsg := bytes.Repeat([]byte("s"), 300) // < 512B on PD0 -> software path
-	largeMsg := bytes.Repeat([]byte("L"), 640) // >= 512B on PD0 -> hardware path
+	smallMsg := bytes.Repeat([]byte("s"), 64)  // < 128B on PD0 -> software path
+	largeMsg := bytes.Repeat([]byte("L"), 256) // >= 128B on PD0 -> hardware path
 
 	for _, tc := range keys {
 		aead, err := zx279133sec.FastNewAESGCM(tc.key)
@@ -575,7 +575,7 @@ func TestZXSecAES192AndPD0Threshold(t *testing.T) {
 		beforeSeal := table.hwSealCalls.Load()
 		ctSmall := aead.Seal(nil, nonce[:], smallMsg, nil)
 		if table.hwSealCalls.Load() != beforeSeal {
-			t.Fatalf("300B packet on PD0 should bypass hardware (<512B)")
+			t.Fatalf("64B packet on PD0 should bypass hardware (<128B)")
 		}
 		ptSmall, err := aead.Open(nil, nonce[:], ctSmall, nil)
 		if err != nil || !bytes.Equal(ptSmall, smallMsg) {
@@ -584,7 +584,7 @@ func TestZXSecAES192AndPD0Threshold(t *testing.T) {
 
 		ctLarge := aead.Seal(nil, nonce[:], largeMsg, nil)
 		if table.hwSealCalls.Load() != beforeSeal+1 {
-			t.Fatalf("640B packet on PD0 must hit hardware (>=512B)")
+			t.Fatalf("256B packet on PD0 must hit hardware (>=128B)")
 		}
 		beforeOpen := table.hwOpenCalls.Load()
 		ptLarge, err := aead.Open(nil, nonce[:], ctLarge, nil)
@@ -592,7 +592,7 @@ func TestZXSecAES192AndPD0Threshold(t *testing.T) {
 			t.Fatalf("large packet Open mismatch: %v", err)
 		}
 		if table.hwOpenCalls.Load() != beforeOpen+1 {
-			t.Fatalf("640B packet Open on PD0 must hit hardware")
+			t.Fatalf("256B packet Open on PD0 must hit hardware")
 		}
 
 		zx279133sec.CloseAEAD(aead)

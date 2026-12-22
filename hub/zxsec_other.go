@@ -15,3 +15,7 @@ func openPlatformZXSecBackend() (zxsecBackend, error) {
 func syncNPUTunDevice(_ string) error {
 	return zx279133sec.ErrUnavailable
 }
+
+func readSystemMemTotalKiB() uint64 {
+	return 0
+}
