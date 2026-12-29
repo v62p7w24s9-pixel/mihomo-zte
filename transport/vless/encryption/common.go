@@ -58,6 +58,20 @@ func (c *CommonConn) closeAEADs() {
 	}
 }
 
+func (c *CommonConn) currentAEAD() (*AEAD, bool) {
+	c.closeMu.Lock()
+	aead, closed := c.AEAD, c.closed
+	c.closeMu.Unlock()
+	return aead, closed
+}
+
+func (c *CommonConn) currentPeerAEAD() (*AEAD, bool) {
+	c.closeMu.Lock()
+	peerAEAD, closed := c.PeerAEAD, c.closed
+	c.closeMu.Unlock()
+	return peerAEAD, closed
+}
+
 func (c *CommonConn) Close() error {
 	var err error
 	if c.Conn != nil {
@@ -81,11 +95,15 @@ func (c *CommonConn) Write(b []byte) (int, error) {
 		n += len(b)
 		headerAndData := outBytes[:5+len(b)+16]
 		EncodeHeader(headerAndData, len(b)+16)
+		aead, closed := c.currentAEAD()
+		if closed || aead == nil {
+			return 0, net.ErrClosed
+		}
 		max := false
-		if bytes.Equal(c.AEAD.Nonce[:], MaxNonce) {
+		if bytes.Equal(aead.Nonce[:], MaxNonce) {
 			max = true
 		}
-		c.AEAD.Seal(headerAndData[:5], nil, b, headerAndData[:5])
+		aead.Seal(headerAndData[:5], nil, b, headerAndData[:5])
 		if max {
 			nextAEAD := NewAEAD(headerAndData, c.UnitedKey, c.UseAES)
 			c.closeMu.Lock()
@@ -116,12 +134,16 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	if c.PeerAEAD == nil { // client's 0-RTT
+	peerAEAD, closed := c.currentPeerAEAD()
+	if closed {
+		return 0, net.ErrClosed
+	}
+	if peerAEAD == nil { // client's 0-RTT
 		serverRandom := make([]byte, 16)
 		if _, err := io.ReadFull(c.Conn, serverRandom); err != nil {
 			return 0, err
 		}
-		peerAEAD := NewAEAD(serverRandom, c.UnitedKey, c.UseAES)
+		peerAEAD = NewAEAD(serverRandom, c.UnitedKey, c.UseAES)
 		c.closeMu.Lock()
 		if c.closed {
 			c.closeMu.Unlock()
@@ -138,7 +160,11 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 		if _, err := io.ReadFull(c.Conn, c.PeerPadding); err != nil {
 			return 0, err
 		}
-		if _, err := c.PeerAEAD.Open(c.PeerPadding[:0], nil, c.PeerPadding, nil); err != nil {
+		peerAEAD, closed = c.currentPeerAEAD()
+		if closed || peerAEAD == nil {
+			return 0, net.ErrClosed
+		}
+		if _, err := peerAEAD.Open(c.PeerPadding[:0], nil, c.PeerPadding, nil); err != nil {
 			return 0, err
 		}
 		c.PeerPadding = nil
@@ -174,11 +200,15 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 	if len(dst) <= len(b) {
 		dst = b[:len(dst)] // avoids another copy()
 	}
+	peerAEAD, closed = c.currentPeerAEAD()
+	if closed || peerAEAD == nil {
+		return 0, net.ErrClosed
+	}
 	var newAEAD *AEAD
-	if bytes.Equal(c.PeerAEAD.Nonce[:], MaxNonce) {
+	if bytes.Equal(peerAEAD.Nonce[:], MaxNonce) {
 		newAEAD = NewAEAD(append(peerHeader[:], peerData...), c.UnitedKey, c.UseAES)
 	}
-	_, err = c.PeerAEAD.Open(dst[:0], nil, peerData, peerHeader[:])
+	_, err = peerAEAD.Open(dst[:0], nil, peerData, peerHeader[:])
 	if newAEAD != nil {
 		c.closeMu.Lock()
 		if c.closed {
