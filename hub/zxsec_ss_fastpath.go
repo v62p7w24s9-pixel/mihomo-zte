@@ -35,11 +35,15 @@ type zxsecSSFastConn struct {
 	rxMu     sync.Mutex
 	rxReady  bool
 	rxFailed bool
-	rxArena  *zx279133sec.SSArenaReader
-	rxNonce  []byte
-	rxSrc    io.Reader
-	rxSrcRaw syscall.RawConn
+	rxArena    *zx279133sec.SSArenaReader
+	rxNonce    []byte
+	rxSrc      io.Reader
+	rxSrcRaw   syscall.RawConn
+	rxWaitOpts singNet.ReadWaitOptions
+	rxHoldErr  error
 }
+
+var _ singNet.ReadWaiter = (*zxsecSSFastConn)(nil)
 
 func newZXSecSSFastConn(ssConn net.Conn, tr *zxsecConnAEADTracker) net.Conn {
 	base := &zxsecTrackedConn{
@@ -300,4 +304,75 @@ func (c *zxsecSSFastConn) ReadBuffer(buffer *buf.Buffer) error {
 		buffer.Extend(n)
 	}
 	return err
+}
+
+func (c *zxsecSSFastConn) InitializeReadWaiter(options singNet.ReadWaitOptions) (needCopy bool) {
+	c.rxMu.Lock()
+	c.rxWaitOpts = options
+	c.rxMu.Unlock()
+	return false
+}
+
+func (c *zxsecSSFastConn) WaitReadBuffer() (*buf.Buffer, error) {
+	c.rxMu.Lock()
+	defer c.rxMu.Unlock()
+
+	if c.rxArena != nil {
+		c.rxArena.ReleaseHeldOutSlot()
+	}
+	if c.rxHoldErr != nil {
+		err := c.rxHoldErr
+		c.rxHoldErr = nil
+		return nil, err
+	}
+	if !c.rxReady && !c.tryBindRXLocked() {
+		b := c.rxWaitOpts.NewBuffer()
+		if err := c.ExtendedConn.ReadBuffer(b); err != nil {
+			b.Release()
+			return nil, err
+		}
+		c.rxWaitOpts.PostReturn(b)
+		c.tryBindRXLocked()
+		return b, nil
+	}
+	plainSlice, zc, err := c.rxArena.ReadDirectSlice(c.rxNonce, c.rxSrc, c.rxSrcRaw)
+	if len(plainSlice) == 0 {
+		if zc {
+			c.rxArena.ReleaseHeldOutSlot()
+		}
+		if err == nil {
+			err = io.EOF
+		}
+		return nil, err
+	}
+	if err != nil {
+		c.rxHoldErr = err
+	}
+	if zc && !c.rxWaitOpts.NeedHeadroom() {
+		return buf.As(plainSlice), nil
+	}
+	b := buf.NewSize(c.rxWaitOpts.FrontHeadroom + len(plainSlice) + c.rxWaitOpts.RearHeadroom)
+	if c.rxWaitOpts.FrontHeadroom > 0 {
+		b.Resize(c.rxWaitOpts.FrontHeadroom, 0)
+	}
+	_, _ = b.Write(plainSlice)
+	if zc {
+		c.rxArena.ReleaseHeldOutSlot()
+	}
+	c.rxWaitOpts.PostReturn(b)
+	return b, nil
+}
+
+func (c *zxsecSSFastConn) Close() error {
+	if c.raw != nil {
+		_ = c.raw.Close()
+	}
+	c.txMu.Lock()
+	c.txMu.Unlock()
+	c.rxMu.Lock()
+	if c.rxArena != nil {
+		c.rxArena.Close()
+	}
+	c.rxMu.Unlock()
+	return c.zxsecTrackedConn.Close()
 }

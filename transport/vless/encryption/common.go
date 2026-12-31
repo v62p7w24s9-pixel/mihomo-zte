@@ -215,7 +215,7 @@ func NewAEAD(ctx, key []byte, useAES bool) *AEAD {
 	if useAES {
 		aead, _ = zx279133sec.FastNewAESGCM(k)
 	} else {
-		aead, _ = chacha20poly1305.New(k)
+		aead, _ = zx279133sec.FastNewChaCha20Poly1305(k)
 	}
 	return &AEAD{AEAD: aead}
 }

@@ -21,6 +21,7 @@ import (
 
 	"github.com/metacubex/tls"
 	utls "github.com/metacubex/utls"
+	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/hkdf"
 
 	"zte/zx279133sec"
@@ -29,7 +30,7 @@ import (
 const (
 	tlsVersion13             uint16 = 0x0304
 	tlsSuiteAES128GCMSHA256  uint16 = 0x1301
-	tlsSuiteAES256GCMSHA384  uint16 = 0x1302
+	tlsSuiteAES256GCMSHA384        uint16 = 0x1302
 )
 
 // tlsHalfOffsets caches verified struct field offsets for *tls.Conn, *utls.Conn, and *gotls.Conn.
@@ -163,7 +164,7 @@ func (w *hwSessionReleaseConn) maybeReupgradeIn() {
 	if cur == nil || sameInterface(cur, w.installedInCipher) {
 		return
 	}
-	if zx279133sec.DisabledByEnv() || zxsecDisabled.Load() || zxsecGetBackend() == nil {
+	if !zxsecAnyHardwareActive() {
 		w.installedInCipher = cur
 		return
 	}
@@ -209,7 +210,7 @@ func (w *hwSessionReleaseConn) maybeReupgradeOut() {
 	if cur == nil || sameInterface(cur, w.installedOutCipher) {
 		return
 	}
-	if zx279133sec.DisabledByEnv() || zxsecDisabled.Load() || zxsecGetBackend() == nil {
+	if !zxsecAnyHardwareActive() {
 		w.installedOutCipher = cur
 		return
 	}
@@ -471,7 +472,7 @@ func upgradeZXSecTLSConnWithKTLS(conn net.Conn, allowKTLSTX bool) net.Conn {
 		return conn
 	}
 	zxsecTLSUpgradeAttempts.Add(1)
-	if zx279133sec.DisabledByEnv() || zxsecDisabled.Load() || zxsecGetBackend() == nil {
+	if !zxsecAnyHardwareActive() {
 		zxsecTLSSkipDisabled.Add(1)
 		return conn
 	}
@@ -622,6 +623,8 @@ func upgradeZXSecTLSConnWithKTLS(conn net.Conn, allowKTLSTX bool) net.Conn {
 	}
 	if kindOut == halfUpgradeCBC || kindIn == halfUpgradeCBC {
 		zxsecTLSUpgradeOKCBC.Add(1)
+	} else if kindOut == halfUpgradeChaCha20 || kindIn == halfUpgradeChaCha20 {
+		zxsecTLSUpgradeOKChaCha20.Add(1)
 	} else {
 		zxsecTLSUpgradeOKGCM.Add(1)
 	}
@@ -648,6 +651,7 @@ const (
 	halfUpgradeNone halfUpgradeKind = iota
 	halfUpgradeGCM
 	halfUpgradeCBC
+	halfUpgradeChaCha20
 )
 
 type halfUpgradeStatus uint8
@@ -660,12 +664,21 @@ const (
 	halfStatusENOSPC
 )
 
-func isKnownNonHWTLSSuite(suite uint16) bool {
+func isChaCha20TLSSuite(suite uint16) bool {
 	switch suite {
-	case 0x1303, // TLS_CHACHA20_POLY1305_SHA256
-		0xcca8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
-		0xcca9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
-		0x000a, // TLS_RSA_WITH_3DES_EDE_CBC_SHA
+	case 0x1303, 0xcca8, 0xcca9:
+		return true
+	default:
+		return false
+	}
+}
+
+func isKnownNonHWTLSSuite(suite uint16) bool {
+	if isChaCha20TLSSuite(suite) {
+		return !zx279133sec.FPGAChaCha20Available()
+	}
+	switch suite {
+	case 0x000a, // TLS_RSA_WITH_3DES_EDE_CBC_SHA
 		0xc012, // TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA
 		0x0005, // TLS_RSA_WITH_RC4_128_SHA
 		0xc007, // TLS_ECDHE_ECDSA_WITH_RC4_128_SHA
@@ -703,6 +716,25 @@ func buildUpgradedHalfCipher(hcCipher any, vers uint16, suite uint16, trafficSec
 		}
 		if _, already := origAEAD.(*trackedZXSecAEAD); already {
 			return nil, nil, halfUpgradeNone, halfStatusAlreadyUpgraded
+		}
+
+		if isChaCha20TLSSuite(suite) {
+			key := deriveOrExtractTLSChaCha20Key(origAEAD, vers, suite, trafficSecret)
+			if len(key) == 0 {
+				return nil, nil, halfUpgradeNone, halfStatusKeyExtractFailed
+			}
+			hwAEAD, isHW, err := allocTrackedZXSecChaCha20(key)
+			clear(key)
+			if err != nil || !isHW || hwAEAD == nil {
+				if hwAEAD != nil {
+					zx279133sec.CloseAEAD(hwAEAD)
+				}
+				return nil, nil, halfUpgradeNone, halfStatusENOSPC
+			}
+			cloned := reflect.New(elemType)
+			cloned.Elem().Set(elem)
+			*(*cipher.AEAD)(unsafe.Add(cloned.UnsafePointer(), aeadField.Offset)) = hwAEAD
+			return cloned.Interface(), hwAEAD, halfUpgradeChaCha20, halfStatusOK
 		}
 
 		key := deriveOrExtractTLSGCMKey(origAEAD, vers, suite, trafficSecret)
@@ -773,6 +805,9 @@ func deriveTLS13TrafficKey(suite uint16, secret []byte) []byte {
 		keyLen = 16
 	case tlsSuiteAES256GCMSHA384:
 		hashFn = sha512.New384
+		keyLen = 32
+	case tlsSuiteChaCha20Poly1305SHA256:
+		hashFn = sha256.New
 		keyLen = 32
 	default:
 		return nil
@@ -1065,4 +1100,91 @@ func verifyAESCBCKey(clonedCBC zx279133sec.CBCMode, key []byte, isRead bool) (ok
 	clonedCBC.SetIV(zeroIV[:])
 	clonedCBC.CryptBlocks(candOut[:], in[:])
 	return refOut == candOut
+}
+
+func deriveOrExtractTLSChaCha20Key(origAEAD cipher.AEAD, vers uint16, suite uint16, trafficSecret []byte) []byte {
+	if vers == tlsVersion13 && len(trafficSecret) > 0 {
+		if key := deriveTLS13TrafficKey(suite, trafficSecret); len(key) == 32 {
+			if verifyChaCha20Key(origAEAD, key) {
+				return key
+			}
+			clear(key)
+		}
+	}
+	return extractVerifiedChaCha20Key(origAEAD)
+}
+
+func extractVerifiedChaCha20Key(origAEAD cipher.AEAD) []byte {
+	rv := reflect.ValueOf(origAEAD)
+	if !rv.IsValid() {
+		return nil
+	}
+	return findChaCha20KeyInValue(rv, 0, func(cand []byte) bool {
+		return verifyChaCha20Key(origAEAD, cand)
+	})
+}
+
+func findChaCha20KeyInValue(v reflect.Value, depth int, verify func([]byte) bool) []byte {
+	if depth > 6 || !v.IsValid() {
+		return nil
+	}
+	for v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr {
+		if v.IsNil() {
+			return nil
+		}
+		v = v.Elem()
+	}
+	switch v.Kind() {
+	case reflect.Array:
+		if v.Len() == 32 && v.Type().Elem().Kind() == reflect.Uint8 {
+			cand := make([]byte, 32)
+			for i := 0; i < 32; i++ {
+				cand[i] = byte(v.Index(i).Uint())
+			}
+			if verify(cand) {
+				return cand
+			}
+			clear(cand)
+		} else if v.Len() == 8 && v.Type().Elem().Kind() == reflect.Uint32 {
+			if key := testRoundZeroWords(v, 32, verify); len(key) == 32 {
+				return key
+			}
+		}
+	case reflect.Slice:
+		if v.Len() == 32 && v.Type().Elem().Kind() == reflect.Uint8 {
+			cand := make([]byte, 32)
+			for i := 0; i < 32; i++ {
+				cand[i] = byte(v.Index(i).Uint())
+			}
+			if verify(cand) {
+				return cand
+			}
+			clear(cand)
+		}
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			if key := findChaCha20KeyInValue(v.Field(i), depth+1, verify); len(key) == 32 {
+				return key
+			}
+		}
+	}
+	return nil
+}
+
+func verifyChaCha20Key(origAEAD cipher.AEAD, key []byte) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	ref, err := chacha20poly1305.New(key)
+	if err != nil {
+		return false
+	}
+	var zeroNonce [12]byte
+	var aad = [5]byte{0x17, 0x03, 0x03, 0x00, 0x10}
+	ct := ref.Seal(nil, zeroNonce[:], nil, aad[:])
+	var plain [16]byte
+	_, err = origAEAD.Open(plain[:0], zeroNonce[:], ct, aad[:])
+	return err == nil
 }

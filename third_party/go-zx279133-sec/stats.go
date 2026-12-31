@@ -261,6 +261,7 @@ func ResetTelemetry() {
 	sdkStats.sm4.reset()
 	sdkStats.hmac.reset()
 	sdkStats.batch.reset()
+	resetFPGATelemetryCounters()
 }
 
 // RecordOpHW records a hardware-executed operation for external/mock test backends.
