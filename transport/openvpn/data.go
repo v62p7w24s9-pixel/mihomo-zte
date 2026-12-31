@@ -17,7 +17,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"golang.org/x/crypto/chacha20poly1305"
 
 	"zte/zx279133sec"
 )
@@ -185,7 +184,7 @@ func newDataChannelAEAD(cipherName string, key []byte) (cipher.AEAD, error) {
 	case CipherAES128GCM, CipherAES192GCM, CipherAES256GCM:
 		return zx279133sec.FastNewAESGCM(key)
 	case CipherChaCha20Poly1305:
-		return chacha20poly1305.New(key)
+		return zx279133sec.FastNewChaCha20Poly1305(key)
 	default:
 		return nil, fmt.Errorf("unsupported openvpn cipher %q", cipherName)
 	}

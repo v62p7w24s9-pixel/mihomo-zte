@@ -22,7 +22,7 @@ var mihomoAEADIfaceTyp = reflect.TypeOf((*cipher.AEAD)(nil)).Elem()
 // WrapVMessConn lazily upgrades sing-vmess's internal reader/writer AES-128-GCM
 // cipher.AEAD instances onto BTTL SEC hardware once initialized on first I/O.
 func WrapVMessConn(conn net.Conn) net.Conn {
-	if conn == nil || zx279133sec.DisabledByEnv() || zxsecDisabled.Load() || zxsecGetBackend() == nil {
+	if conn == nil || !zxsecAnyHardwareActive() {
 		return conn
 	}
 	return &zxsecVMessConn{
@@ -170,6 +170,14 @@ func upgradeNestedAEADCiphersMihomo(cur any, tr *zxsecConnAEADTracker, depth int
 							clear(key)
 							if err == nil && hwAEAD != nil {
 								*aeadPtr = hwAEAD
+							}
+						} else if zx279133sec.FPGAChaCha20Available() {
+							if ckey := extractVerifiedChaCha20Key(orig); len(ckey) == 32 {
+								hwAEAD, err := tr.newChaCha20AEAD(ckey)
+								clear(ckey)
+								if err == nil && hwAEAD != nil {
+									*aeadPtr = hwAEAD
+								}
 							}
 						}
 					}
