@@ -29,7 +29,215 @@ func unwrapHWGCM(a cipher.AEAD) *hwGCM {
 	return nil
 }
 
+func (w *SSArenaWriter) writeChunksFPGAArena(fpga *fpgaAEAD, nonce []byte, src []byte, dst io.Writer, dstRaw syscall.RawConn) (int, error) {
+	if fpga.eng == nil || fpga.eng.arena == nil || fpga.eng.inCooldown() {
+		return w.writeChunksSoftware(nonce, src, dst)
+	}
+	written := 0
+	var frames [1][]byte
+	for len(src) > 0 {
+		slotOff, slotBuf, ok := fpga.eng.arena.TryAcquireSlot()
+		if !ok {
+			n, err := w.writeChunksSoftware(nonce, src, dst)
+			return written + n, err
+		}
+		released := false
+		release := func() {
+			if !released {
+				released = true
+				fpga.eng.arena.ReleaseSlot(slotOff)
+			}
+		}
+		consumed, wireBytes, err := encodeFPGASlotChunks(fpga, nonce, w.maxChunk, src, slotOff, slotBuf)
+		if err != nil {
+			release()
+			n, swErr := w.writeChunksSoftware(nonce, src, dst)
+			return written + n, swErr
+		}
+		frames[0] = slotBuf[:wireBytes]
+		if err := w.writeFramesFromArena(dst, dstRaw, frames[:1], release); err != nil {
+			release()
+			return written, err
+		}
+		release()
+		written += consumed
+		src = src[consumed:]
+	}
+	return written, nil
+}
+
+func (r *SSArenaReader) readIntoFPGAArena(fpga *fpgaAEAD, nonce []byte, dst []byte, src io.Reader, srcRaw syscall.RawConn) (int, error) {
+	if fpga.eng == nil || fpga.eng.arena == nil || fpga.eng.inCooldown() {
+		return r.readIntoSoftware(nonce, dst, src)
+	}
+	slotCap := int(fpga.eng.arena.info.SlotSize)
+	maxHW := fpga.eng.maxJobDataLen()
+	if slotCap <= ssHdrLen+gcmTagSize {
+		return r.readIntoSoftware(nonce, dst, src)
+	}
+
+	for {
+		if r.hasPendingLen && (r.pendingLen > maxHW || r.pendingLen+gcmTagSize > slotCap) {
+			return r.readIntoSoftware(nonce, dst, src)
+		}
+		want := r.computeReadTarget(len(dst), slotCap)
+		if r.hasPendingLen && want < r.pendingLen+gcmTagSize {
+			want = r.pendingLen + gcmTagSize
+		}
+
+		if r.hasCompleteWork() {
+			slotOff, slotBuf, ok := fpga.eng.arena.TryAcquireSlot()
+			if !ok {
+				return r.readIntoSoftware(nonce, dst, src)
+			}
+			total := copy(slotBuf, r.rxStash)
+			r.rxStash = r.rxStash[:0]
+			if srcRaw != nil && total < want {
+				topMax := want - total
+				_ = srcRaw.Control(func(fd uintptr) {
+					for {
+						r1, _, errno := syscall.Syscall(
+							syscall.SYS_READ,
+							fd,
+							uintptr(unsafe.Pointer(&slotBuf[total])),
+							uintptr(topMax),
+						)
+						if errno == syscall.EINTR {
+							continue
+						}
+						if errno == 0 && r1 > 0 {
+							total += int(r1)
+						}
+						return
+					}
+				})
+				runtime.KeepAlive(slotBuf)
+			}
+			outN, err := r.decodeFPGASlotFrames(fpga, nonce, dst, slotOff, slotBuf, total)
+			fpga.eng.arena.ReleaseSlot(slotOff)
+			if outN > 0 || err != nil {
+				return outN, err
+			}
+			continue
+		}
+
+		if srcRaw != nil {
+			stashLen := len(r.rxStash)
+			maxRead := want - stashLen
+			if maxRead < 1 {
+				maxRead = slotCap - stashLen
+			}
+			if maxRead < 1 {
+				return r.readIntoSoftware(nonce, dst, src)
+			}
+			var slotOff uint32
+			var slotBuf []byte
+			var total int
+			var readErr error
+			var slotBusy bool
+
+			rcErr := srcRaw.Read(func(fd uintptr) bool {
+				sOff, sBuf, ok := fpga.eng.arena.TryAcquireSlot()
+				if !ok {
+					slotBusy = true
+					return true
+				}
+				if stashLen > 0 {
+					copy(sBuf[:stashLen], r.rxStash)
+				}
+				for {
+					r1, _, errno := syscall.Syscall(
+						syscall.SYS_READ,
+						fd,
+						uintptr(unsafe.Pointer(&sBuf[stashLen])),
+						uintptr(maxRead),
+					)
+					if errno == syscall.EINTR {
+						continue
+					}
+					if errno == syscall.EAGAIN || errno == syscall.EWOULDBLOCK {
+						fpga.eng.arena.ReleaseSlot(sOff)
+						return false
+					}
+					if errno != 0 {
+						fpga.eng.arena.ReleaseSlot(sOff)
+						readErr = errno
+						return true
+					}
+					if r1 == 0 {
+						fpga.eng.arena.ReleaseSlot(sOff)
+						if stashLen > 0 || r.hasPendingLen {
+							readErr = io.ErrUnexpectedEOF
+						} else {
+							readErr = io.EOF
+						}
+						return true
+					}
+					slotOff = sOff
+					slotBuf = sBuf
+					total = stashLen + int(r1)
+					return true
+				}
+			})
+			if slotBusy {
+				return r.readIntoSoftware(nonce, dst, src)
+			}
+			if rcErr != nil {
+				return 0, rcErr
+			}
+			if readErr != nil {
+				return 0, readErr
+			}
+			r.rxStash = r.rxStash[:0]
+			outN, err := r.decodeFPGASlotFrames(fpga, nonce, dst, slotOff, slotBuf, total)
+			fpga.eng.arena.ReleaseSlot(slotOff)
+			if outN > 0 || err != nil {
+				return outN, err
+			}
+			continue
+		}
+
+		stashLen := len(r.rxStash)
+		maxRead := want - stashLen
+		if maxRead < 1 {
+			maxRead = slotCap - stashLen
+		}
+		if cap(r.swBuf) < maxRead {
+			r.swBuf = make([]byte, maxRead)
+		}
+		n, rerr := src.Read(r.swBuf[:maxRead])
+		if n == 0 {
+			if rerr == io.EOF && (stashLen > 0 || r.hasPendingLen) {
+				return 0, io.ErrUnexpectedEOF
+			}
+			return 0, rerr
+		}
+		slotOff, slotBuf, ok := fpga.eng.arena.TryAcquireSlot()
+		if !ok {
+			r.rxStash = append(r.rxStash, r.swBuf[:n]...)
+			return r.readIntoSoftware(nonce, dst, src)
+		}
+		total := copy(slotBuf, r.rxStash)
+		total += copy(slotBuf[total:], r.swBuf[:n])
+		r.rxStash = r.rxStash[:0]
+		outN, err := r.decodeFPGASlotFrames(fpga, nonce, dst, slotOff, slotBuf, total)
+		fpga.eng.arena.ReleaseSlot(slotOff)
+		if outN > 0 || err != nil {
+			return outN, err
+		}
+		if rerr != nil {
+			if rerr == io.EOF && (len(r.rxStash) > 0 || r.hasPendingLen) {
+				return 0, io.ErrUnexpectedEOF
+			}
+			return 0, rerr
+		}
+	}
+}
+
 func (w *SSArenaWriter) writeChunksPlatform(nonce []byte, src []byte, dst io.Writer, dstRaw syscall.RawConn) (int, error) {
+	if fpga := unwrapFPGAAEAD(w.aead); fpga != nil && !fpga.closed.Load() {
+		return w.writeChunksFPGAArenaAsync(fpga, nonce, src, dst, dstRaw)
+	}
 	hw := unwrapHWGCM(w.aead)
 	if hw == nil || hw.closed.Load() || hw.dev == nil {
 		return w.writeChunksSoftware(nonce, src, dst)
@@ -168,6 +376,13 @@ func (w *SSArenaWriter) writeFramesFromArena(dst io.Writer, dstRaw syscall.RawCo
 }
 
 func (r *SSArenaReader) readIntoPlatform(nonce []byte, dst []byte, src io.Reader, srcRaw syscall.RawConn) (int, error) {
+	if fpga := unwrapFPGAAEAD(r.aead); fpga != nil && !fpga.closed.Load() {
+		if fpga.eng != nil && fpga.eng.arena != nil {
+			_, n, _, err := r.readCoreFPGAArena(fpga, nonce, len(dst), false, dst, src, srcRaw)
+			return n, err
+		}
+		return r.readIntoFPGATransport(fpga, nonce, dst, src)
+	}
 	hw := unwrapHWGCM(r.aead)
 	if hw == nil || hw.closed.Load() || hw.dev == nil {
 		return r.readIntoSoftware(nonce, dst, src)

@@ -38,7 +38,7 @@ const (
 	DirDecrypt            = 1
 	MaxBatch              = 64
 	MaxKeySize            = 64
-	MaxSessions           = 256
+	MaxSessions           = 1024
 	DefaultSlotSize       = 65536
 	MaxDataLen            = 65280
 	DefaultArenaSize      = 2 * 1024 * 1024 // 32 * 64 KiB concurrent zero-copy slots

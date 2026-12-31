@@ -15,7 +15,6 @@ import (
 
 	"github.com/metacubex/mihomo/common/pool"
 
-	"golang.org/x/crypto/chacha20poly1305"
 
 	"zte/zx279133sec"
 )
@@ -266,11 +265,12 @@ func (c *RecordConn) newAEADFor(base []byte, epoch uint32) (cipher.AEAD, error) 
 		}
 		return a, nil
 	case "chacha20-poly1305":
-		a, err := chacha20poly1305.New(key[:32])
+		a, err := zx279133sec.FastNewChaCha20Poly1305(key[:32])
 		if err != nil {
 			return nil, err
 		}
 		if a.NonceSize() != recordHeaderSize {
+			zx279133sec.CloseAEAD(a)
 			return nil, fmt.Errorf("unexpected chacha nonce size: %d", a.NonceSize())
 		}
 		return a, nil

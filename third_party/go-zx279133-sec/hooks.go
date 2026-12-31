@@ -19,6 +19,7 @@ var (
 	ReleaseTLSSessionHook          func(conn net.Conn, dir KTLSDir) bool
 	WrapSSMethodHook               func(cipherName string, password string, timeFunc func() time.Time, fallback any) any
 	NewAESGCMHook                  func(key []byte) (cipher.AEAD, error)
+	NewChaCha20Poly1305Hook        func(key []byte) (cipher.AEAD, error)
 	NewAESCCMHook                  func(key []byte, tagSize int) (cipher.AEAD, error)
 	NewAESCTRHook                  func(key, iv []byte) (cipher.Stream, error)
 	NewAESCBCHook                  func(key, iv []byte, decrypt bool) (CBCMode, error)
@@ -36,6 +37,14 @@ func FastNewAESGCM(key []byte) (cipher.AEAD, error) {
 		return NewAESGCMHook(key)
 	}
 	return NewAESGCM(key)
+}
+
+// FastNewChaCha20Poly1305 invokes any registered tracked FPGA ChaCha20-Poly1305 constructor, or NewChaCha20Poly1305.
+func FastNewChaCha20Poly1305(key []byte) (cipher.AEAD, error) {
+	if NewChaCha20Poly1305Hook != nil {
+		return NewChaCha20Poly1305Hook(key)
+	}
+	return NewChaCha20Poly1305(key)
 }
 
 // WrapVMessConn lazily upgrades sing-vmess AES-GCM AEADs when hub ZXSEC is linked.

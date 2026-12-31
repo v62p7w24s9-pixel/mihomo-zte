@@ -70,7 +70,119 @@ func (w *SSArenaWriter) WriteChunks(nonce []byte, src []byte, dst io.Writer, dst
 	if len(nonce) != gcmStandardNonceSz || w.aead == nil {
 		return 0, ErrInvalidArg
 	}
+	if fpga := unwrapFPGAAEAD(w.aead); fpga != nil && !fpga.closed.Load() {
+		if fpga.eng != nil && fpga.eng.arena != nil {
+			return w.writeChunksPlatform(nonce, src, dst, dstRaw)
+		}
+		return w.writeChunksFPGA(fpga, nonce, src, dst)
+	}
 	return w.writeChunksPlatform(nonce, src, dst, dstRaw)
+}
+
+
+const fpgaSSMaxChunk = 1800
+
+func (w *SSArenaWriter) writeChunksFPGA(fpga *fpgaAEAD, nonce []byte, src []byte, dst io.Writer) (int, error) {
+	if fpga.eng == nil || fpga.eng.inCooldown() {
+		return w.writeChunksSoftware(nonce, src, dst)
+	}
+	maxC := w.maxChunk
+	if maxC <= 0 || maxC > fpgaSSMaxChunk {
+		maxC = fpgaSSMaxChunk
+	}
+	written := 0
+	var jobs [FPGARingWindow]FPGAJob
+	var jobPayOff [FPGARingWindow]int
+	var jobPayLen [FPGARingWindow]int
+
+	for len(src) > 0 {
+		var curNonce [12]byte
+		copy(curNonce[:], nonce)
+
+		rem := src
+		nChunks := 0
+		totalWire := 0
+		for nChunks < FPGARingWindow && len(rem) > 0 {
+			n := len(rem)
+			if n > maxC {
+				n = maxC
+			}
+			totalWire += ssHdrLen + n + FPGATagLen
+			rem = rem[n:]
+			nChunks++
+		}
+		if cap(w.overflow) < totalWire {
+			w.overflow = make([]byte, totalWire)
+		}
+		outBuf := w.overflow[:totalWire]
+
+		rem = src
+		off := 0
+		hwCnt := 0
+		consumed := 0
+		for cIdx := 0; cIdx < nChunks; cIdx++ {
+			n := len(rem)
+			if n > maxC {
+				n = maxC
+			}
+			chunk := rem[:n]
+			rem = rem[n:]
+			consumed += n
+
+			// 2B big-endian length header (<128B -> zero-syscall software AEAD)
+			var lenHdr [2]byte
+			binary.BigEndian.PutUint16(lenHdr[:], uint16(n))
+			fpga.soft.Seal(outBuf[off:off], curNonce[:], lenHdr[:], nil)
+			fpga.statsBucket().tx.recordSW(2, FallbackShortPayload)
+			SSIncreaseNonce(curNonce[:])
+			off += ssHdrLen
+
+			if n >= fpga.minBytes {
+				jb := &jobs[hwCnt]
+				*jb = FPGAJob{
+					KeyID:   fpga.slot,
+					Alg:     fpga.alg,
+					Decrypt: false,
+					Data:    chunk,
+					OutData: outBuf[off : off+n],
+				}
+				copy(jb.Nonce[:], curNonce[:])
+				jobPayOff[hwCnt] = off
+				jobPayLen[hwCnt] = n
+				hwCnt++
+			} else {
+				fpga.soft.Seal(outBuf[off:off], curNonce[:], chunk, nil)
+				fpga.statsBucket().tx.recordSW(n, FallbackShortPayload)
+			}
+			SSIncreaseNonce(curNonce[:])
+			off += n + FPGATagLen
+		}
+
+		if hwCnt > 0 {
+			if err := fpga.eng.SubmitJobs(jobs[:hwCnt]); err != nil {
+				// Nonce was not mutated yet; complete remaining tail cleanly via fallback.
+				nSw, swErr := w.writeChunksSoftware(nonce, src, dst)
+				return written + nSw, swErr
+			}
+			for k := 0; k < hwCnt; k++ {
+				if jobs[k].Status != 0 {
+					nSw, swErr := w.writeChunksSoftware(nonce, src, dst)
+					return written + nSw, swErr
+				}
+				tagPos := jobPayOff[k] + jobPayLen[k]
+				copy(outBuf[tagPos:tagPos+FPGATagLen], jobs[k].OutTag[:])
+				fpga.statsBucket().tx.recordHW(jobPayLen[k])
+			}
+		}
+
+		copy(nonce, curNonce[:])
+		if _, err := dst.Write(outBuf); err != nil {
+			return written, err
+		}
+		written += consumed
+		src = src[consumed:]
+	}
+	return written, nil
 }
 
 func (w *SSArenaWriter) writeChunksSoftware(nonce []byte, src []byte, dst io.Writer) (int, error) {
@@ -236,6 +348,12 @@ type SSArenaReader struct {
 	hasPendingLen bool
 	pendingLen    int
 	swBuf         []byte
+	directSWBuf   []byte
+	pendingErr    error
+	asyncRX       *fpgaAsyncRXSlot
+	heldOutDev    *fpgaArenaDevice
+	heldOutOff    uint32
+	hasHeldOut    bool
 }
 
 // NewSSArenaReader creates an Arena-backed Shadowsocks chunk reader.
@@ -251,7 +369,40 @@ func NewSSArenaReader(aead cipher.AEAD, maxChunk int) *SSArenaReader {
 
 // ReadInto reads and decrypts one or more Shadowsocks chunks into dst.
 // nonce must be a 12-byte slice (mutated in place). srcRaw may be nil.
+func (r *SSArenaReader) ReleaseHeldOutSlot() {
+	if r.hasHeldOut {
+		r.hasHeldOut = false
+		if r.heldOutDev != nil {
+			r.heldOutDev.ReleaseSlot(r.heldOutOff)
+			r.heldOutDev = nil
+		}
+	}
+}
+
+func (r *SSArenaReader) Close() {
+	if r != nil {
+		r.closePlatform()
+	}
+}
+
+func (r *SSArenaReader) ReadDirectSlice(nonce []byte, src io.Reader, srcRaw syscall.RawConn) ([]byte, bool, error) {
+	r.ReleaseHeldOutSlot()
+	if len(nonce) != gcmStandardNonceSz || r.aead == nil {
+		return nil, false, ErrInvalidArg
+	}
+	if len(r.plainStash) > 0 {
+		if cap(r.directSWBuf) < len(r.plainStash) {
+			r.directSWBuf = make([]byte, len(r.plainStash))
+		}
+		n := copy(r.directSWBuf[:len(r.plainStash)], r.plainStash)
+		r.plainStash = r.plainStash[:0]
+		return r.directSWBuf[:n], false, nil
+	}
+	return r.readDirectPlatform(nonce, src, srcRaw)
+}
+
 func (r *SSArenaReader) ReadInto(nonce []byte, dst []byte, src io.Reader, srcRaw syscall.RawConn) (int, error) {
+	r.ReleaseHeldOutSlot()
 	if len(dst) == 0 {
 		return 0, nil
 	}
@@ -617,4 +768,13 @@ func (r *SSArenaReader) readIntoSoftware(nonce []byte, dst []byte, src io.Reader
 		}
 		return n, nil
 	}
+}
+
+// IsFPGA reports whether this reader is bound to an active Artix-7 FPGA AEAD.
+func (r *SSArenaReader) IsFPGA() bool {
+	if r == nil || r.aead == nil {
+		return false
+	}
+	fpga := unwrapFPGAAEAD(r.aead)
+	return fpga != nil && !fpga.closed.Load()
 }

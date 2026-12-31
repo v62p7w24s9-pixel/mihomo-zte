@@ -24,6 +24,8 @@ import (
 	M "github.com/metacubex/sing/common/metadata"
 	singNet "github.com/metacubex/sing/common/network"
 
+	"golang.org/x/crypto/chacha20poly1305"
+
 	"zte/zx279133sec"
 )
 
@@ -37,12 +39,14 @@ type zxsecTelemetry struct {
 	AllocAESCTR     uint64 `json:"alloc_aes_ctr"`
 	AllocAESCBC     uint64 `json:"alloc_aes_cbc"`
 	AllocHMAC       uint64 `json:"alloc_hmac"`
+	AllocChaCha20   uint64 `json:"alloc_chacha20"`
 }
 
 type zxsecTLSTelemetry struct {
 	UpgradeAttempts         uint64            `json:"upgrade_attempts"`
 	UpgradeOKGCM            uint64            `json:"upgrade_ok_gcm"`
 	UpgradeOKCBC            uint64            `json:"upgrade_ok_cbc"`
+	UpgradeOKChaCha20       uint64            `json:"upgrade_ok_chacha20"`
 	KTLSTXUpgraded          uint64            `json:"ktls_tx_upgraded"`
 	KTLSRXUpgraded          uint64            `json:"ktls_rx_upgraded"`
 	KTLSFallbackPD1         uint64            `json:"ktls_fallback_pd1"`
@@ -84,7 +88,8 @@ type zxsecFullTelemetry struct {
 	TLS                  zxsecTLSTelemetry             `json:"tls"`
 	Dataplane            zx279133sec.TelemetrySnapshot `json:"dataplane"`
 	Memory               zxsecMemoryTelemetry          `json:"memory"`
-	DirectOffload        DirectOffloadTelemetry        `json:"direct_offload"`
+	DirectOffload        DirectOffloadTelemetry          `json:"direct_offload"`
+	FPGA                 zx279133sec.FPGATelemetrySnapshot `json:"fpga"`
 }
 
 var (
@@ -97,10 +102,12 @@ var (
 	zxsecAllocAESCTR     atomic.Uint64
 	zxsecAllocAESCBC     atomic.Uint64
 	zxsecAllocHMAC       atomic.Uint64
+	zxsecAllocChaCha20   atomic.Uint64
 
 	zxsecTLSUpgradeAttempts         atomic.Uint64
 	zxsecTLSUpgradeOKGCM            atomic.Uint64
 	zxsecTLSUpgradeOKCBC            atomic.Uint64
+	zxsecTLSUpgradeOKChaCha20       atomic.Uint64
 	zxsecTLSKTLSTXUpgraded          atomic.Uint64
 	zxsecTLSKTLSRXUpgraded          atomic.Uint64
 	zxsecTLSKTLSFallbackPD1         atomic.Uint64
@@ -169,6 +176,7 @@ func currentZXSecStats() zxsecTelemetry {
 		AllocAESCTR:     zxsecAllocAESCTR.Load(),
 		AllocAESCBC:     zxsecAllocAESCBC.Load(),
 		AllocHMAC:       zxsecAllocHMAC.Load(),
+		AllocChaCha20:   zxsecAllocChaCha20.Load(),
 	}
 }
 
@@ -177,6 +185,7 @@ func currentZXSecTLSStats() zxsecTLSTelemetry {
 		UpgradeAttempts:         zxsecTLSUpgradeAttempts.Load(),
 		UpgradeOKGCM:            zxsecTLSUpgradeOKGCM.Load(),
 		UpgradeOKCBC:            zxsecTLSUpgradeOKCBC.Load(),
+		UpgradeOKChaCha20:       zxsecTLSUpgradeOKChaCha20.Load(),
 		KTLSTXUpgraded:          zxsecTLSKTLSTXUpgraded.Load(),
 		KTLSRXUpgraded:          zxsecTLSKTLSRXUpgraded.Load(),
 		KTLSFallbackPD1:         zxsecTLSKTLSFallbackPD1.Load(),
@@ -214,10 +223,12 @@ func resetZXSecCounters() {
 	zxsecAllocAESCTR.Store(0)
 	zxsecAllocAESCBC.Store(0)
 	zxsecAllocHMAC.Store(0)
+	zxsecAllocChaCha20.Store(0)
 
 	zxsecTLSUpgradeAttempts.Store(0)
 	zxsecTLSUpgradeOKGCM.Store(0)
 	zxsecTLSUpgradeOKCBC.Store(0)
+	zxsecTLSUpgradeOKChaCha20.Store(0)
 	zxsecTLSKTLSTXUpgraded.Store(0)
 	zxsecTLSKTLSRXUpgraded.Store(0)
 	zxsecTLSKTLSFallbackPD1.Store(0)
@@ -250,7 +261,8 @@ func resetZXSecStats() {
 func buildZXSecFullTelemetry() any {
 	backend := zxsecGetBackend()
 	disabledEnv := zx279133sec.DisabledByEnv()
-	enabled := !disabledEnv && !zxsecDisabled.Load() && backend != nil
+	fpgaSnap := zx279133sec.SnapshotFPGATelemetry()
+	enabled := (!disabledEnv && !zxsecDisabled.Load() && backend != nil) || fpgaSnap.Available
 
 	snap := zxsecFullTelemetry{
 		Enabled:              enabled,
@@ -262,12 +274,23 @@ func buildZXSecFullTelemetry() any {
 		Dataplane:            zx279133sec.SnapshotTelemetry(),
 		Memory:               currentZXSecMemoryStats(),
 		DirectOffload:        currentZXSecDirectOffloadStats(),
+		FPGA:                 fpgaSnap,
 	}
 	if backend != nil {
 		info := backend.Info()
 		queueMode := fmt.Sprintf("PD%d (dedicated)", info.QueueID)
 		if info.QueueID == 0 {
 			queueMode = "PD0 (1Q-Mux)"
+		} else if qids := zx279133sec.DefaultPoolQueueIDs(); len(qids) > 1 {
+			var qb strings.Builder
+			for idx, qid := range qids {
+				if idx > 0 {
+					qb.WriteByte('+')
+				}
+				qb.WriteString(fmt.Sprintf("PD%d", qid))
+			}
+			qb.WriteString(" (dedicated)")
+			queueMode = qb.String()
 		}
 		var slots uint32
 		if info.SlotSize > 0 {
@@ -343,24 +366,87 @@ func isZXSecBusyErr(err error) bool {
 
 // allocTrackedZXSecAESGCM attempts to allocate a hardware-backed AES-GCM session.
 // On unavailability or ENOSPC it falls back to stdlib AES-GCM without failing.
+func wrapTrackedHWAEAD(rawAEAD cipher.AEAD, alg uint32, isChaCha bool) *trackedZXSecAEAD {
+	t := &trackedZXSecAEAD{
+		AEAD: rawAEAD,
+		alg:  alg,
+	}
+	zxsecActiveSessions.Add(1)
+	zxsecTotalAllocated.Add(1)
+	if isChaCha {
+		zxsecAllocChaCha20.Add(1)
+	} else {
+		zxsecAllocAESGCM.Add(1)
+	}
+	runtime.SetFinalizer(t, (*trackedZXSecAEAD).finalize)
+	return t
+}
+
+func allocTrackedZXSecChaCha20(key []byte) (cipher.AEAD, bool, error) {
+	soft, err := chacha20poly1305.New(key)
+	if err != nil {
+		return nil, false, err
+	}
+	if !zxsecAnyHardwareActive() || !zx279133sec.FPGAChaCha20Available() {
+		return soft, false, nil
+	}
+	rawFPGA, gotFPGA, fErr := zx279133sec.NewFPGAChaCha20Poly1305(key, soft)
+	if fErr != nil || !gotFPGA || rawFPGA == nil {
+		return soft, false, nil
+	}
+	return wrapTrackedHWAEAD(rawFPGA, 0xff02, true), true, nil
+}
+
+func newTrackedZXSecChaCha20(key []byte) (cipher.AEAD, error) {
+	a, _, err := allocTrackedZXSecChaCha20(key)
+	return a, err
+}
+
+var zxsecAESStripeSeq atomic.Uint64
+
 func allocTrackedZXSecAESGCM(key []byte) (aead cipher.AEAD, isHW bool, err error) {
 	alg, err := zxsecAlgForKey(key)
 	if err != nil {
 		return nil, false, err
 	}
-	if zx279133sec.DisabledByEnv() || zxsecDisabled.Load() {
+	if !zxsecAnyHardwareActive() {
 		sw, swErr := newSoftwareAESGCM(key)
 		return sw, false, swErr
 	}
 
+	canFPGA := (len(key) == 16 || len(key) == 32) && zx279133sec.FPGAAvailable()
 	backend := zxsecGetBackend()
-	if backend == nil {
-		sw, swErr := newSoftwareAESGCM(key)
-		return sw, false, swErr
+	if zx279133sec.DisabledByEnv() || zxsecDisabled.Load() {
+		backend = nil
 	}
 
-	rawAEAD, gotHW, hwErr := backend.NewAESGCM(alg, key)
-	if hwErr != nil || !gotHW || rawAEAD == nil {
+	// Policy "all" -> 100% Artix-7 FPGA primary; Policy "auto" -> 50/50 connection-pair
+	// hardware striping across BTTL SEC Arena and Artix-7 FPGA Arena (2 AEADs = TX+RX pair).
+	secQueues := len(zx279133sec.DefaultPoolQueueIDs())
+	if secQueues < 1 {
+		secQueues = 1
+	}
+	pairSeq := (zxsecAESStripeSeq.Add(1) - 1) >> 1
+	stripeFPGA := canFPGA && (zx279133sec.PreferFPGAForAES() ||
+		(backend != nil && (pairSeq%uint64(secQueues+1)) == uint64(secQueues)))
+	if stripeFPGA {
+		if fpgaRaw, gotFPGA, fErr := zx279133sec.NewFPGAAESGCM(key, nil); fErr == nil && gotFPGA && fpgaRaw != nil {
+			return wrapTrackedHWAEAD(fpgaRaw, alg, false), true, nil
+		}
+	}
+
+	if backend != nil {
+		rawAEAD, gotHW, hwErr := backend.NewAESGCM(alg, key)
+		if hwErr == nil && gotHW && rawAEAD != nil {
+			return wrapTrackedHWAEAD(rawAEAD, alg, false), true, nil
+		}
+		// Overflow onto Artix-7 FPGA when BTTL SEC is full or unavailable;
+		// count ENOSPC fallback only if neither HW engine can host the session.
+		if canFPGA {
+			if fpgaRaw, gotFPGA, fErr := zx279133sec.NewFPGAAESGCM(key, nil); fErr == nil && gotFPGA && fpgaRaw != nil {
+				return wrapTrackedHWAEAD(fpgaRaw, alg, false), true, nil
+			}
+		}
 		if isZXSecBusyErr(hwErr) {
 			zxsecENOSPCFallbacks.Add(1)
 		}
@@ -371,15 +457,13 @@ func allocTrackedZXSecAESGCM(key []byte) (aead cipher.AEAD, isHW bool, err error
 		return sw, false, swErr
 	}
 
-	t := &trackedZXSecAEAD{
-		AEAD: rawAEAD,
-		alg:  alg,
+	if canFPGA {
+		if fpgaRaw, gotFPGA, fErr := zx279133sec.NewFPGAAESGCM(key, nil); fErr == nil && gotFPGA && fpgaRaw != nil {
+			return wrapTrackedHWAEAD(fpgaRaw, alg, false), true, nil
+		}
 	}
-	zxsecActiveSessions.Add(1)
-	zxsecTotalAllocated.Add(1)
-	zxsecAllocAESGCM.Add(1)
-	runtime.SetFinalizer(t, (*trackedZXSecAEAD).finalize)
-	return t, true, nil
+	sw, swErr := newSoftwareAESGCM(key)
+	return sw, false, swErr
 }
 
 // newTrackedZXSecAESGCM implements zx279133sec.NewAESGCMHook for Shadowsocks / VMess / AEAD callers.
@@ -579,6 +663,13 @@ func (t *trackedZXSecAEAD) Close() error {
 	return nil
 }
 
+func (t *trackedZXSecAEAD) UnwrapAEAD() cipher.AEAD {
+	if t == nil {
+		return nil
+	}
+	return t.AEAD
+}
+
 func (t *trackedZXSecAEAD) SealArenaBatch(items []zx279133sec.AEADBatchItem) error {
 	if t == nil || t.AEAD == nil {
 		return zx279133sec.ErrInvalidArg
@@ -682,6 +773,30 @@ func (tr *zxsecConnAEADTracker) newAEAD(key []byte) (cipher.AEAD, error) {
 	return aead, nil
 }
 
+func (tr *zxsecConnAEADTracker) newChaCha20AEAD(key []byte) (cipher.AEAD, error) {
+	tr.mu.Lock()
+	if tr.closed {
+		tr.mu.Unlock()
+		return chacha20poly1305.New(key)
+	}
+	tr.mu.Unlock()
+
+	aead, isHW, err := allocTrackedZXSecChaCha20(key)
+	if err != nil || !isHW {
+		return aead, err
+	}
+
+	tr.mu.Lock()
+	if tr.closed {
+		tr.mu.Unlock()
+		zx279133sec.CloseAEAD(aead)
+		return chacha20poly1305.New(key)
+	}
+	tr.aeads = append(tr.aeads, aead)
+	tr.mu.Unlock()
+	return aead, nil
+}
+
 func (tr *zxsecConnAEADTracker) closeAll() {
 	if tr == nil {
 		return
@@ -779,28 +894,37 @@ type zxsecSSMethod struct {
 	base            shadowsocks.Method
 	elemType        reflect.Type
 	ctorFieldOffset uintptr
+	isChaCha        bool
 }
 
 var ssCtorType = reflect.TypeOf((ssAEADConstructorFunc)(nil))
 
-func isSupportedSSHardwareCipher(cipherName string) bool {
+func classifySSHardwareCipher(cipherName string) (supported bool, isChaCha bool) {
 	switch strings.ToLower(strings.TrimSpace(cipherName)) {
 	case "aes-128-gcm", "aes-192-gcm", "aes-256-gcm",
 		"2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm":
-		return true
+		return true, false
+	case "chacha20-ietf-poly1305", "chacha20-poly1305",
+		"2022-blake3-chacha20-poly1305":
+		return zx279133sec.FPGAChaCha20Available(), true
 	default:
-		return false
+		return false, false
 	}
 }
 
-// wrapZXSecSSMethod upgrades AES-128/192/256-GCM Shadowsocks & SS-2022 TCP stream
-// methods to allocate tracked hardware AEADs per connection and release them on Close().
-// Stateless per-packet UDP keeps software AES-GCM to avoid per-datagram session churn.
+func isSupportedSSHardwareCipher(cipherName string) bool {
+	ok, _ := classifySSHardwareCipher(cipherName)
+	return ok
+}
+
+// wrapZXSecSSMethod upgrades AES-GCM and FPGA ChaCha20-Poly1305 Shadowsocks & SS-2022 TCP
+// stream methods to allocate tracked hardware AEADs per connection and release them on Close().
 func wrapZXSecSSMethod(cipherName string, _ string, _ func() time.Time, fallback any) any {
-	if zx279133sec.DisabledByEnv() || zxsecDisabled.Load() || zxsecGetBackend() == nil {
+	if !zxsecAnyHardwareActive() {
 		return fallback
 	}
-	if !isSupportedSSHardwareCipher(cipherName) {
+	okCipher, isChaCha := classifySSHardwareCipher(cipherName)
+	if !okCipher {
 		return fallback
 	}
 	baseMethod, ok := fallback.(shadowsocks.Method)
@@ -822,6 +946,7 @@ func wrapZXSecSSMethod(cipherName string, _ string, _ func() time.Time, fallback
 		base:            baseMethod,
 		elemType:        elemType,
 		ctorFieldOffset: ctorField.Offset,
+		isChaCha:        isChaCha,
 	}
 }
 
@@ -830,7 +955,11 @@ func (m *zxsecSSMethod) cloneWithTracker(tr *zxsecConnAEADTracker) shadowsocks.M
 	clonedPtr := reflect.New(m.elemType)
 	clonedPtr.Elem().Set(origVal)
 	ctorPtr := (*ssAEADConstructorFunc)(unsafe.Add(clonedPtr.UnsafePointer(), m.ctorFieldOffset))
-	*ctorPtr = tr.newAEAD
+	if m.isChaCha {
+		*ctorPtr = tr.newChaCha20AEAD
+	} else {
+		*ctorPtr = tr.newAEAD
+	}
 	if out, ok := clonedPtr.Interface().(shadowsocks.Method); ok {
 		return out
 	}
@@ -838,7 +967,7 @@ func (m *zxsecSSMethod) cloneWithTracker(tr *zxsecConnAEADTracker) shadowsocks.M
 }
 
 func (m *zxsecSSMethod) DialConn(conn net.Conn, destination M.Socksaddr) (net.Conn, error) {
-	if zx279133sec.DisabledByEnv() || zxsecDisabled.Load() || zxsecGetBackend() == nil {
+	if !zxsecAnyHardwareActive() {
 		return m.base.DialConn(conn, destination)
 	}
 	tr := &zxsecConnAEADTracker{}
@@ -852,7 +981,7 @@ func (m *zxsecSSMethod) DialConn(conn net.Conn, destination M.Socksaddr) (net.Co
 }
 
 func (m *zxsecSSMethod) DialEarlyConn(conn net.Conn, destination M.Socksaddr) net.Conn {
-	if zx279133sec.DisabledByEnv() || zxsecDisabled.Load() || zxsecGetBackend() == nil {
+	if !zxsecAnyHardwareActive() {
 		return m.base.DialEarlyConn(conn, destination)
 	}
 	tr := &zxsecConnAEADTracker{}

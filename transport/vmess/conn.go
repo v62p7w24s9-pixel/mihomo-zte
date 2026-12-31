@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/metacubex/randv2"
-	"golang.org/x/crypto/chacha20poly1305"
 
 	"zte/zx279133sec"
 )
@@ -258,20 +257,28 @@ func newConn(conn net.Conn, id *ID, dst *DstAddr, security Security, isAead bool
 		}
 		reader = newAEADReader(conn, rxAEAD, respBodyIV[:])
 	case SecurityCHACHA20POLY1305:
+		var err error
 		key := make([]byte, 32)
 		t := md5.Sum(reqBodyKey[:])
 		copy(key, t[:])
 		t = md5.Sum(key[:16])
 		copy(key[16:], t[:])
-		aead, _ := chacha20poly1305.New(key)
-		writer = newAEADWriter(conn, aead, reqBodyIV[:])
+		txAEAD, err = zx279133sec.FastNewChaCha20Poly1305(key)
+		if err != nil {
+			return nil, err
+		}
+		writer = newAEADWriter(conn, txAEAD, reqBodyIV[:])
 
 		t = md5.Sum(respBodyKey[:])
 		copy(key, t[:])
 		t = md5.Sum(key[:16])
 		copy(key[16:], t[:])
-		aead, _ = chacha20poly1305.New(key)
-		reader = newAEADReader(conn, aead, respBodyIV[:])
+		rxAEAD, err = zx279133sec.FastNewChaCha20Poly1305(key)
+		if err != nil {
+			zx279133sec.CloseAEAD(txAEAD)
+			return nil, err
+		}
+		reader = newAEADReader(conn, rxAEAD, respBodyIV[:])
 	}
 
 	c := &Conn{

@@ -35,13 +35,15 @@ type zxsecSSFastConn struct {
 	rxMu     sync.Mutex
 	rxReady  bool
 	rxFailed bool
-	rxArena  *zx279133sec.SSArenaReader
-	rxNonce  []byte
-	rxSrc    io.Reader
-	rxSrcRaw syscall.RawConn
-
-	readWaitOptions singNet.ReadWaitOptions
+	rxArena    *zx279133sec.SSArenaReader
+	rxNonce    []byte
+	rxSrc      io.Reader
+	rxSrcRaw   syscall.RawConn
+	rxWaitOpts singNet.ReadWaitOptions
+	rxHoldErr  error
 }
+
+var _ singNet.ReadWaiter = (*zxsecSSFastConn)(nil)
 
 func newZXSecSSFastConn(ssConn net.Conn, tr *zxsecConnAEADTracker) net.Conn {
 	base := &zxsecTrackedConn{
@@ -305,7 +307,9 @@ func (c *zxsecSSFastConn) ReadBuffer(buffer *buf.Buffer) error {
 }
 
 func (c *zxsecSSFastConn) InitializeReadWaiter(options singNet.ReadWaitOptions) (needCopy bool) {
-	c.readWaitOptions = options
+	c.rxMu.Lock()
+	c.rxWaitOpts = options
+	c.rxMu.Unlock()
 	return false
 }
 
@@ -313,24 +317,61 @@ func (c *zxsecSSFastConn) WaitReadBuffer() (*buf.Buffer, error) {
 	c.rxMu.Lock()
 	defer c.rxMu.Unlock()
 
+	if c.rxArena != nil {
+		c.rxArena.ReleaseHeldOutSlot()
+	}
+	if c.rxHoldErr != nil {
+		err := c.rxHoldErr
+		c.rxHoldErr = nil
+		return nil, err
+	}
 	if !c.rxReady && !c.tryBindRXLocked() {
-		buffer := c.readWaitOptions.NewBuffer()
+		buffer := c.rxWaitOpts.NewBuffer()
 		n, err := c.raw.Read(buffer.FreeBytes())
 		if err == nil {
 			c.tryBindRXLocked()
 		}
 		if n > 0 {
 			buffer.Extend(n)
-			c.readWaitOptions.PostReturn(buffer)
+			c.rxWaitOpts.PostReturn(buffer)
 			return buffer, nil
 		}
 		buffer.Release()
 		return nil, err
 	}
 
+	if c.rxArena.IsFPGA() {
+		plainSlice, zc, err := c.rxArena.ReadDirectSlice(c.rxNonce, c.rxSrc, c.rxSrcRaw)
+		if len(plainSlice) == 0 {
+			if zc {
+				c.rxArena.ReleaseHeldOutSlot()
+			}
+			if err == nil {
+				err = io.EOF
+			}
+			return nil, err
+		}
+		if err != nil {
+			c.rxHoldErr = err
+		}
+		if zc && !c.rxWaitOpts.NeedHeadroom() {
+			return buf.As(plainSlice), nil
+		}
+		b := buf.NewSize(c.rxWaitOpts.FrontHeadroom + len(plainSlice) + c.rxWaitOpts.RearHeadroom)
+		if c.rxWaitOpts.FrontHeadroom > 0 {
+			b.Resize(c.rxWaitOpts.FrontHeadroom, 0)
+		}
+		_, _ = b.Write(plainSlice)
+		if zc {
+			c.rxArena.ReleaseHeldOutSlot()
+		}
+		c.rxWaitOpts.PostReturn(b)
+		return b, nil
+	}
+
 	const ssFastReadSize = 65536
-	buffer := buf.NewSize(c.readWaitOptions.FrontHeadroom + ssFastReadSize + c.readWaitOptions.RearHeadroom)
-	buffer.Resize(c.readWaitOptions.FrontHeadroom, 0)
+	buffer := buf.NewSize(c.rxWaitOpts.FrontHeadroom + ssFastReadSize + c.rxWaitOpts.RearHeadroom)
+	buffer.Resize(c.rxWaitOpts.FrontHeadroom, 0)
 	dst := buffer.FreeBytes()
 	if len(dst) > ssFastReadSize {
 		dst = dst[:ssFastReadSize]
@@ -338,9 +379,23 @@ func (c *zxsecSSFastConn) WaitReadBuffer() (*buf.Buffer, error) {
 	n, err := c.rxArena.ReadInto(c.rxNonce, dst, c.rxSrc, c.rxSrcRaw)
 	if n > 0 {
 		buffer.Extend(n)
-		c.readWaitOptions.PostReturn(buffer)
+		c.rxWaitOpts.PostReturn(buffer)
 		return buffer, nil
 	}
 	buffer.Release()
 	return nil, err
+}
+
+func (c *zxsecSSFastConn) Close() error {
+	if c.raw != nil {
+		_ = c.raw.Close()
+	}
+	c.txMu.Lock()
+	c.txMu.Unlock()
+	c.rxMu.Lock()
+	if c.rxArena != nil {
+		c.rxArena.Close()
+	}
+	c.rxMu.Unlock()
+	return c.zxsecTrackedConn.Close()
 }
