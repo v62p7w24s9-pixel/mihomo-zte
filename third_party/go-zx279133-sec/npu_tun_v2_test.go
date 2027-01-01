@@ -106,10 +106,16 @@ func TestSQMTunnelQoSClassificationAndContextStamping(t *testing.T) {
 		t.Fatalf("HTTPS TCP:443 unmarked must keep CS0 (0), got %d", got)
 	}
 
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-	sock := mockRawSocketConn{Conn: c1}
+	var sock net.Conn
+	if udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}); err == nil {
+		defer udpConn.Close()
+		sock = udpConn
+	} else {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+		sock = mockRawSocketConn{Conn: c1}
+	}
 
 	// Proxy flow with gaming UDP port must stamp outer socket.
 	ctxProxy := WithFlowQoSContext(context.Background(), 0, true, 27015, false)
