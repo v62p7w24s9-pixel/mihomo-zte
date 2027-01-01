@@ -16,6 +16,8 @@ type Device struct {
 }
 
 func DefaultDevice() (*Device, error)      { return nil, ErrUnavailable }
+func AcquirePoolDevice() (*Device, error)  { return nil, ErrUnavailable }
+func DefaultPoolQueueIDs() []uint32        { return nil }
 func OpenDevice(_ uint32) (*Device, error) { return nil, ErrUnavailable }
 func (d *Device) Info() Info {
 	if d == nil {

@@ -39,7 +39,7 @@ func NewAESCCMWithThreshold(key []byte, tagSize, minHWBytes int) (cipher.AEAD, e
 	if DisabledByEnv() || len(key) != 16 {
 		return sw, nil
 	}
-	dev, err := DefaultDevice()
+	dev, err := AcquirePoolDevice()
 	if err != nil || (dev.info.AlgMask&(1<<AlgAES128CCM)) == 0 {
 		return sw, nil
 	}
@@ -238,7 +238,7 @@ func NewAESCTRWithThreshold(key, iv []byte, minHWBytes int) (cipher.Stream, erro
 	if !ok {
 		return cipher.NewCTR(blk, iv), nil
 	}
-	dev, err := DefaultDevice()
+	dev, err := AcquirePoolDevice()
 	if err != nil || (dev.info.AlgMask&(1<<alg)) == 0 {
 		return cipher.NewCTR(blk, iv), nil
 	}
@@ -422,7 +422,7 @@ func NewAESCBCWithThreshold(key, iv []byte, decrypt bool, minHWBytes int) (CBCMo
 	if !ok {
 		return sw, nil
 	}
-	dev, err := DefaultDevice()
+	dev, err := AcquirePoolDevice()
 	if err != nil || (dev.info.AlgMask&(1<<alg)) == 0 {
 		return sw, nil
 	}
@@ -600,7 +600,7 @@ func NewAESECBWithThreshold(key []byte, minHWBytes int) (ECBMode, error) {
 	if !ok {
 		return sw, nil
 	}
-	dev, err := DefaultDevice()
+	dev, err := AcquirePoolDevice()
 	if err != nil || (dev.info.AlgMask&(1<<alg)) == 0 {
 		return sw, nil
 	}
@@ -724,7 +724,7 @@ func NewHMACSHA256WithThreshold(key []byte, minHWBytes int) (hash.Hash, error) {
 	if DisabledByEnv() {
 		return hmac.New(sha256.New, key), nil
 	}
-	dev, err := DefaultDevice()
+	dev, err := AcquirePoolDevice()
 	if err != nil || (dev.info.AlgMask&(1<<AlgHMACSHA256)) == 0 {
 		return hmac.New(sha256.New, key), nil
 	}

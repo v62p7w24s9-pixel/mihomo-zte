@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -298,5 +299,107 @@ func TestZXSecBareTCPKTLSTXHybridPD0AndExclusions(t *testing.T) {
 	_ = upVision.Close()
 	if table.activeCount() != 0 {
 		t.Fatalf("Vision PD1 slots leaked")
+	}
+}
+
+func TestZXSecKTLSRXControlAndReadWaiter(t *testing.T) {
+	origRecv := ktlsRecvRecordFunc
+	origAttachRX := ktlsAttachRXFunc
+	origAttachTX := ktlsAttachFunc
+	origCtrl := ktlsSendControlFunc
+	t.Cleanup(func() {
+		ktlsRecvRecordFunc = origRecv
+		ktlsAttachRXFunc = origAttachRX
+		ktlsAttachTXFunc := origAttachTX
+		ktlsAttachFunc = ktlsAttachTXFunc
+		ktlsSendControlFunc = origCtrl
+	})
+
+	type fakeRec struct {
+		typ  uint8
+		data []byte
+	}
+	// Handshake: NewSessionTicket(4, len=3) + KeyUpdate(24, len=1, req=1)
+	nst := []byte{tlsHandshakeTypeNewSessionTicket, 0, 0, 3, 0xaa, 0xbb, 0xcc}
+	ku := []byte{tlsHandshakeTypeKeyUpdate, 0, 0, 1, 1}
+	payload1 := []byte("HELLO-KTLS-RX-SMALL")
+	payload2 := bytes.Repeat([]byte("BULK64K-"), 6000) // 48000 B > 32 KiB
+	queue := []fakeRec{
+		{typ: tlsRecordTypeChangeCipherSpec, data: []byte{1}},
+		{typ: tlsRecordTypeHandshake, data: nst},
+		{typ: tlsRecordTypeApplicationData, data: payload1},
+		{typ: tlsRecordTypeHandshake, data: ku},
+		{typ: tlsRecordTypeApplicationData, data: payload2},
+		{typ: tlsRecordTypeAlert, data: []byte{1, 0}}, // close_notify
+	}
+	idx := 0
+	var rxRekeys, txRekeys, txCtrlSends int
+	ktlsRecvRecordFunc = func(_ syscall.RawConn, dst []byte) (uint8, int, error) {
+		if idx >= len(queue) {
+			return 0, 0, io.EOF
+		}
+		rec := queue[idx]
+		idx++
+		n := copy(dst, rec.data)
+		return rec.typ, n, nil
+	}
+	ktlsAttachRXFunc = func(_ *net.TCPConn, _ syscall.RawConn, _ uint16, _ uint16, _, _, _ []byte) error {
+		rxRekeys++
+		return nil
+	}
+	ktlsAttachFunc = func(_ *net.TCPConn, _ syscall.RawConn, _ uint16, _ uint16, _, _, _ []byte) error {
+		txRekeys++
+		return nil
+	}
+	ktlsSendControlFunc = func(_ syscall.RawConn, _ uint8, _ []byte) error {
+		txCtrlSends++
+		return nil
+	}
+
+	c := &ktlsTXConn{
+		rawConn:   dummyRawConn{},
+		inMu:      &sync.Mutex{},
+		outMu:     &sync.Mutex{},
+		ktlsRX:    true,
+		tlsSuite:  tlsSuiteAES256GCMSHA384,
+		ktlsSuite: zx279133sec.TLSCipherAESGCM256,
+		rxSecret:  bytes.Repeat([]byte{0x11}, 48),
+		txSecret:  bytes.Repeat([]byte{0x22}, 48),
+	}
+	if tx, rx := c.KTLSOffloadState(); !tx || !rx {
+		t.Fatalf("expected KTLSOffloadState=(true,true), got (%v,%v)", tx, rx)
+	}
+
+	// 1. Tiny 1-byte reads must skip CCS + NST and preserve full payload1 via rxAppStash.
+	var got1 []byte
+	one := make([]byte, 1)
+	for len(got1) < len(payload1) {
+		n, err := c.Read(one)
+		if err != nil {
+			t.Fatalf("tiny Read failed at %d: %v", len(got1), err)
+		}
+		got1 = append(got1, one[:n]...)
+	}
+	if !bytes.Equal(got1, payload1) {
+		t.Fatalf("payload1 mismatch: got %q want %q", got1, payload1)
+	}
+
+	// 2. 64 KiB WaitReadBuffer must process KeyUpdate(req=1) and return 48000 B in 1 buffer.
+	c.InitializeReadWaiter(N.ReadWaitOptions{})
+	b, err := c.WaitReadBuffer()
+	if err != nil {
+		t.Fatalf("WaitReadBuffer failed: %v", err)
+	}
+	if !bytes.Equal(b.Bytes(), payload2) {
+		t.Fatalf("payload2 mismatch: len=%d want=%d", b.Len(), len(payload2))
+	}
+	b.Release()
+	if rxRekeys != 1 || txRekeys != 1 || txCtrlSends != 1 {
+		t.Fatalf("KeyUpdate(req=1) rekey counts unexpected: rx=%d tx=%d ctrl=%d", rxRekeys, txRekeys, txCtrlSends)
+	}
+
+	// 3. close_notify Alert must cleanly yield io.EOF.
+	if b2, err := c.WaitReadBuffer(); err != io.EOF || b2 != nil {
+		t.Fatalf("expected (nil, io.EOF) on close_notify, got (%v, %v)", b2, err)
 	}
 }

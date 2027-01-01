@@ -10,17 +10,20 @@ import (
 	"unsafe"
 )
 
-// NPUCtlDirectConn holds a reusable /dev/zx279133-ctl descriptor for zero-fork
-// ZTE_NPU_TUN_V2_OP_DIRECT_BATCH ioctl submissions.
+// NPUCtlDirectConn holds a reusable /dev/nnp (or legacy /dev/zx279133-ctl) descriptor
+// for zero-fork ZTE_NPU_TUN_V2_OP_DIRECT_BATCH ioctl submissions.
 type NPUCtlDirectConn struct {
 	fd int
 }
 
-// OpenNPUCtlDirect opens /dev/zx279133-ctl for binary 0x0e DIRECT_BATCH operations.
+// OpenNPUCtlDirect opens /dev/nnp first (with /dev/zx279133-ctl fallback) for binary 0x0e DIRECT_BATCH operations.
 func OpenNPUCtlDirect() (*NPUCtlDirectConn, error) {
-	fd, err := syscall.Open(NPUCtlDevPath, syscall.O_RDWR|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Open(NPUCtlDevPathNNP, syscall.O_RDWR|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, err
+		fd, err = syscall.Open(NPUCtlDevPath, syscall.O_RDWR|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &NPUCtlDirectConn{fd: fd}, nil
 }

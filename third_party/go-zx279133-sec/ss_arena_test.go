@@ -183,6 +183,7 @@ func TestSSDecodeSlotFrames_PipelinedBatch2AndFragmented(t *testing.T) {
 						return mockHWSubmit(sw, off, buf, cnt, &calls, &maxOps)
 					},
 					false,
+					nil,
 				)
 				if err != nil {
 					t.Fatalf("decodeSlotFrames: %v", err)
@@ -225,6 +226,7 @@ func TestSSDecodeSlotFrames_AuthFailureRejected(t *testing.T) {
 			return mockHWSubmit(sw, off, buf, cnt, &calls, &maxOps)
 		},
 		false,
+		nil,
 	)
 	if !errors.Is(err, ErrAuthFailed) {
 		t.Fatalf("expected ErrAuthFailed on corrupted pipelined hdr, got %v", err)

@@ -39,6 +39,8 @@ type zxsecSSFastConn struct {
 	rxNonce  []byte
 	rxSrc    io.Reader
 	rxSrcRaw syscall.RawConn
+
+	readWaitOptions singNet.ReadWaitOptions
 }
 
 func newZXSecSSFastConn(ssConn net.Conn, tr *zxsecConnAEADTracker) net.Conn {
@@ -300,4 +302,45 @@ func (c *zxsecSSFastConn) ReadBuffer(buffer *buf.Buffer) error {
 		buffer.Extend(n)
 	}
 	return err
+}
+
+func (c *zxsecSSFastConn) InitializeReadWaiter(options singNet.ReadWaitOptions) (needCopy bool) {
+	c.readWaitOptions = options
+	return false
+}
+
+func (c *zxsecSSFastConn) WaitReadBuffer() (*buf.Buffer, error) {
+	c.rxMu.Lock()
+	defer c.rxMu.Unlock()
+
+	if !c.rxReady && !c.tryBindRXLocked() {
+		buffer := c.readWaitOptions.NewBuffer()
+		n, err := c.raw.Read(buffer.FreeBytes())
+		if err == nil {
+			c.tryBindRXLocked()
+		}
+		if n > 0 {
+			buffer.Extend(n)
+			c.readWaitOptions.PostReturn(buffer)
+			return buffer, nil
+		}
+		buffer.Release()
+		return nil, err
+	}
+
+	const ssFastReadSize = 65536
+	buffer := buf.NewSize(c.readWaitOptions.FrontHeadroom + ssFastReadSize + c.readWaitOptions.RearHeadroom)
+	buffer.Resize(c.readWaitOptions.FrontHeadroom, 0)
+	dst := buffer.FreeBytes()
+	if len(dst) > ssFastReadSize {
+		dst = dst[:ssFastReadSize]
+	}
+	n, err := c.rxArena.ReadInto(c.rxNonce, dst, c.rxSrc, c.rxSrcRaw)
+	if n > 0 {
+		buffer.Extend(n)
+		c.readWaitOptions.PostReturn(buffer)
+		return buffer, nil
+	}
+	buffer.Release()
+	return nil, err
 }

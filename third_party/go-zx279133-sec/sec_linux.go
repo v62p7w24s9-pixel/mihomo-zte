@@ -38,9 +38,11 @@ type Device struct {
 }
 
 var (
-	defaultOnce sync.Once
-	defaultDev  *Device
-	defaultErr  error
+	defaultOnce   sync.Once
+	defaultDev    *Device
+	defaultPool   []*Device
+	defaultPoolRR atomic.Uint64
+	defaultErr    error
 )
 
 func detectDefaultArenaSize() uint32 {
@@ -51,15 +53,63 @@ func detectDefaultArenaSize() uint32 {
 	return RecommendedArenaSize(parseMemTotalKiB(string(b)))
 }
 
-// DefaultDevice lazily opens the process-wide /dev/zx279133-sec WC arena pool.
+// DefaultDevice lazily opens the process-wide /dev/zx279133-sec arena pool.
+// When the hardware exposes multiple distinct dedicated user queues (e.g. PD1+PD2),
+// additional handles are opened up to the distinct queue count for lock-free
+// round-robin parallel dispatch via AcquirePoolDevice().
 func DefaultDevice() (*Device, error) {
 	if DisabledByEnv() {
 		return nil, ErrUnavailable
 	}
 	defaultOnce.Do(func() {
-		defaultDev, defaultErr = OpenDevice(detectDefaultArenaSize())
+		arenaBytes := detectDefaultArenaSize()
+		dev0, err := OpenDevice(arenaBytes)
+		if err != nil {
+			defaultErr = err
+			return
+		}
+		defaultDev = dev0
+		defaultPool = []*Device{dev0}
+		if dev0.info.QueueID != 0 {
+			seen := map[uint32]bool{dev0.info.QueueID: true}
+			for i := 1; i < 4; i++ {
+				extra, e := OpenDevice(arenaBytes)
+				if e != nil {
+					break
+				}
+				if seen[extra.info.QueueID] || extra.info.QueueID == 0 {
+					_ = extra.Close()
+					break
+				}
+				seen[extra.info.QueueID] = true
+				defaultPool = append(defaultPool, extra)
+			}
+		}
 	})
 	return defaultDev, defaultErr
+}
+
+// AcquirePoolDevice returns a /dev/zx279133-sec handle from the process pool,
+// round-robin distributing sessions across all discovered dedicated PD queues.
+func AcquirePoolDevice() (*Device, error) {
+	dev, err := DefaultDevice()
+	if err != nil || len(defaultPool) <= 1 {
+		return dev, err
+	}
+	idx := defaultPoolRR.Add(1) - 1
+	return defaultPool[idx%uint64(len(defaultPool))], nil
+}
+
+// DefaultPoolQueueIDs returns the hardware queue IDs active in the default pool.
+func DefaultPoolQueueIDs() []uint32 {
+	if _, err := DefaultDevice(); err != nil || len(defaultPool) == 0 {
+		return nil
+	}
+	out := make([]uint32, len(defaultPool))
+	for i, d := range defaultPool {
+		out[i] = d.info.QueueID
+	}
+	return out
 }
 
 // OpenDevice opens an isolated /dev/zx279133-sec handle and mmaps its WC arena.
@@ -435,7 +485,7 @@ func NewAESGCMWithThreshold(key []byte, minHWBytes int) (cipher.AEAD, error) {
 		return sw, nil
 	}
 
-	dev, err := DefaultDevice()
+	dev, err := AcquirePoolDevice()
 	if err != nil || (dev.info.AlgMask&(1<<alg)) == 0 {
 		return sw, nil
 	}

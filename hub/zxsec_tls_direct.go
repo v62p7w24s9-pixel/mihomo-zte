@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha256"
@@ -49,6 +50,10 @@ type tlsHalfOffsets struct {
 	seqOff           uintptr
 	hasErr           bool
 	errOff           uintptr
+	hasRXBuffers     bool
+	rawInputOff      uintptr
+	inputOff         uintptr
+	handOff          uintptr
 }
 
 var (
@@ -59,6 +64,8 @@ var (
 	mutexTyp        = reflect.TypeOf(sync.Mutex{})
 	atomicBoolTyp   = reflect.TypeOf(atomic.Bool{})
 	byteSliceTyp    = reflect.TypeOf([]byte(nil))
+	bytesBufferTyp  = reflect.TypeOf(bytes.Buffer{})
+	bytesReaderTyp  = reflect.TypeOf(bytes.Reader{})
 	ktlsTestForceOK atomic.Bool
 )
 
@@ -414,6 +421,17 @@ func probeTLSHalfOffsets(t reflect.Type) (off tlsHalfOffsets) {
 		off.hasErr = true
 		off.errOff = errField.Offset
 	}
+	rawInField, okRawIn := t.FieldByName("rawInput")
+	inBufField, okInBuf := t.FieldByName("input")
+	handField, okHand := t.FieldByName("hand")
+	if okRawIn && rawInField.Type == bytesBufferTyp &&
+		okInBuf && inBufField.Type == bytesReaderTyp &&
+		okHand && handField.Type == bytesBufferTyp {
+		off.hasRXBuffers = true
+		off.rawInputOff = rawInField.Offset
+		off.inputOff = inBufField.Offset
+		off.handOff = handField.Offset
+	}
 	return off
 }
 
@@ -551,13 +569,45 @@ func upgradeZXSecTLSConnWithKTLS(conn net.Conn, allowKTLSTX bool) net.Conn {
 			clear(txKey)
 			clear(txIV)
 			if tupleOK && attachErr == nil {
-				// TX is now offloaded to kernel SOL_TLS (PD0); upgrade ONLY RX to PD1 (saving 1 PD1 slot).
-				newInCipher, rxHW, _, statusIn := buildUpgradedHalfCipher(*inCipherPtr, vers, suite, inSecret, true)
-				if statusIn == halfStatusOK {
-					*inCipherPtr = newInCipher
-				} else {
-					recordHalfUpgradeSkip(statusIn, suite)
+				ktlsRX := false
+				var rxSecretCopy, txSecretCopy []byte
+				if off.hasRXBuffers && len(inSecret) > 0 {
+					rawInputBuf := (*bytes.Buffer)(unsafe.Add(connPtr, off.rawInputOff))
+					inputRdr := (*bytes.Reader)(unsafe.Add(connPtr, off.inputOff))
+					handBuf := (*bytes.Buffer)(unsafe.Add(connPtr, off.handOff))
+					if rawInputBuf.Len() == 0 && inputRdr.Len() == 0 && handBuf.Len() == 0 {
+						inSeq := *(*[8]byte)(unsafe.Add(inPtr, off.seqOff))
+						rxKey := deriveTLS13TrafficKey(suite, inSecret)
+						rxIV := deriveTLS13TrafficIV(suite, inSecret)
+						if verifyTLS13KTLSTuple(*inCipherPtr, rxKey, rxIV, inSeq) {
+							if err := ktlsAttachRXFunc(tcpConn, rawSyscallConn, zx279133sec.TLSVersion13, ktlsSuite, rxKey, rxIV, inSeq[:]); err == nil {
+								ktlsRX = true
+								rxSecretCopy = append([]byte(nil), inSecret...)
+								txSecretCopy = append([]byte(nil), outSecret...)
+							}
+						}
+						clear(rxKey)
+						clear(rxIV)
+					}
+				}
+
+				var (
+					newInCipher any
+					rxHW        any
+					statusIn    halfUpgradeStatus
+				)
+				if ktlsRX {
 					newInCipher = *inCipherPtr
+					statusIn = halfStatusOK
+				} else {
+					// TX is offloaded to kernel SOL_TLS (PD0); upgrade RX to PD1/PD2 userspace pool.
+					newInCipher, rxHW, _, statusIn = buildUpgradedHalfCipher(*inCipherPtr, vers, suite, inSecret, true)
+					if statusIn == halfStatusOK {
+						*inCipherPtr = newInCipher
+					} else {
+						recordHalfUpgradeSkip(statusIn, suite)
+						newInCipher = *inCipherPtr
+					}
 				}
 				shadowAEAD, _ := cloneUserspaceXORNonceAEAD(*outCipherPtr)
 				rel := &hwSessionReleaseConn{
@@ -575,6 +625,9 @@ func upgradeZXSecTLSConnWithKTLS(conn net.Conn, allowKTLSTX bool) net.Conn {
 					ktlsShadowSeq:      outSeq,
 				}
 				rel.txReleased.Store(true)
+				if ktlsRX {
+					rel.rxReleased.Store(true)
+				}
 				*innerConnPtr = rel
 				var outErrPtr *error
 				if off.hasErr {
@@ -587,10 +640,17 @@ func upgradeZXSecTLSConnWithKTLS(conn net.Conn, allowKTLSTX bool) net.Conn {
 				return &ktlsTXConn{
 					Conn:      conn,
 					bareConn:  bareConn,
+					tcpConn:   tcpConn,
 					rawConn:   rawSyscallConn,
+					inMu:      inMu,
 					outMu:     outMu,
 					outErrPtr: outErrPtr,
 					release:   rel,
+					ktlsRX:    ktlsRX,
+					tlsSuite:  suite,
+					ktlsSuite: ktlsSuite,
+					rxSecret:  rxSecretCopy,
+					txSecret:  txSecretCopy,
 				}
 			}
 		}

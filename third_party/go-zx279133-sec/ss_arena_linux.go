@@ -183,6 +183,85 @@ func (r *SSArenaReader) readIntoPlatform(nonce []byte, dst []byte, src io.Reader
 		return err
 	}
 
+	makeLargeFn := func(slotOff uint32, slotBuf []byte) func(pos, end uint32) (int, bool, error) {
+		return func(pos, end uint32) (int, bool, error) {
+			pLen := r.pendingLen
+			need := pLen + gcmTagSize
+			if len(dst) < pLen || pLen > r.maxChunk || hw.closed.Load() || !hw.large.init(hw.dev, hw.rawKey) || !hw.large.hasHInv {
+				return 0, false, nil
+			}
+			maxByHW := (int(MaxDataLen) - gcmTagSize) &^ 15
+			maxBySlot := (len(slotBuf) - int(pos) - gcmTagSize) &^ 15
+			n1 := maxByHW
+			if maxBySlot < n1 {
+				n1 = maxBySlot
+			}
+			if n1 < 32768 || pLen <= n1 || pLen-n1 > 4096 {
+				return 0, false, nil
+			}
+			c1End := int(pos) + n1
+			if int(end) < c1End {
+				n, rerr := io.ReadFull(src, slotBuf[end:c1End])
+				end += uint32(n)
+				if rerr != nil {
+					if rerr == io.EOF {
+						rerr = io.ErrUnexpectedEOF
+					}
+					return 0, true, rerr
+				}
+			}
+			remNeed := need - n1
+			var tailBuf [4096 + gcmTagSize]byte
+			already := int(end) - c1End
+			var trailing []byte
+			if already >= remNeed {
+				copy(tailBuf[:remNeed], slotBuf[c1End:c1End+remNeed])
+				if already > remNeed {
+					trailing = slotBuf[c1End+remNeed : end]
+				}
+			} else {
+				if already > 0 {
+					copy(tailBuf[:already], slotBuf[c1End:end])
+				}
+				if _, rerr := io.ReadFull(src, tailBuf[already:remNeed]); rerr != nil {
+					if rerr == io.EOF {
+						rerr = io.ErrUnexpectedEOF
+					}
+					return 0, true, rerr
+				}
+			}
+			handled, derr := hw.openLargeFromSlot(dst[:pLen], nonce, slotOff, slotBuf, pos, n1, tailBuf[:remNeed])
+			if !handled {
+				// Never drop bytes already read from src: fallback to SW/standard Open on assembled ciphertext.
+				if cap(r.swBuf) < need {
+					r.swBuf = make([]byte, need)
+				}
+				copy(r.swBuf[:n1], slotBuf[pos:c1End])
+				copy(r.swBuf[n1:need], tailBuf[:remNeed])
+				if len(trailing) > 0 {
+					r.saveRxStash(trailing)
+				}
+				plain, swErr := hw.sw.Open(dst[:0], nonce, r.swBuf[:need], nil)
+				if swErr != nil {
+					return 0, true, ErrAuthFailed
+				}
+				sdkStats.aesGCM.rx.recordSW(pLen, FallbackSlotBusy)
+				SSIncreaseNonce(nonce)
+				r.hasPendingLen = false
+				return len(plain), true, nil
+			}
+			if len(trailing) > 0 {
+				r.saveRxStash(trailing)
+			}
+			if derr != nil {
+				return 0, true, derr
+			}
+			SSIncreaseNonce(nonce)
+			r.hasPendingLen = false
+			return pLen, true, nil
+		}
+	}
+
 	for {
 		// If next frame exceeds hardware MaxDataLen or single 64 KiB Arena slot, use standard/large path.
 		if r.hasPendingLen && (r.pendingLen+gcmTagSize > MaxDataLen || r.pendingLen+gcmTagSize > slotCap) {
@@ -226,7 +305,7 @@ func (r *SSArenaReader) readIntoPlatform(nonce []byte, dst []byte, src io.Reader
 				runtime.KeepAlive(slotBuf)
 			}
 
-			outN, err := r.decodeSlotFrames(hw.sessID, hw.sw, nonce, dst, slotOff, slotBuf, total, submitFn, true)
+			outN, err := r.decodeSlotFrames(hw.sessID, hw.sw, nonce, dst, slotOff, slotBuf, total, submitFn, true, makeLargeFn(slotOff, slotBuf))
 			hw.dev.ReleaseSlot(slotOff)
 			if outN > 0 || err != nil {
 				return outN, err
@@ -306,7 +385,7 @@ func (r *SSArenaReader) readIntoPlatform(nonce []byte, dst []byte, src io.Reader
 			}
 
 			r.rxStash = r.rxStash[:0]
-			outN, err := r.decodeSlotFrames(hw.sessID, hw.sw, nonce, dst, slotOff, slotBuf, total, submitFn, true)
+			outN, err := r.decodeSlotFrames(hw.sessID, hw.sw, nonce, dst, slotOff, slotBuf, total, submitFn, true, makeLargeFn(slotOff, slotBuf))
 			hw.dev.ReleaseSlot(slotOff)
 			if outN > 0 || err != nil {
 				return outN, err
@@ -338,7 +417,7 @@ func (r *SSArenaReader) readIntoPlatform(nonce []byte, dst []byte, src io.Reader
 		total := copy(slotBuf[ssRxDataBase:], r.rxStash)
 		total += copy(slotBuf[ssRxDataBase+total:], r.swBuf[:n])
 		r.rxStash = r.rxStash[:0]
-		outN, err := r.decodeSlotFrames(hw.sessID, hw.sw, nonce, dst, slotOff, slotBuf, total, submitFn, true)
+		outN, err := r.decodeSlotFrames(hw.sessID, hw.sw, nonce, dst, slotOff, slotBuf, total, submitFn, true, makeLargeFn(slotOff, slotBuf))
 		hw.dev.ReleaseSlot(slotOff)
 		if outN > 0 || err != nil {
 			return outN, err

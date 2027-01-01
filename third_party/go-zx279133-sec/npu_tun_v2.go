@@ -12,11 +12,12 @@ import (
 	"unsafe"
 )
 
-// Exact binary UAPI 0x0e constants & structures mirroring include/uapi/linux/zte_npu_ctl.h.
+// Exact binary UAPI 0x0e constants & structures mirroring nnp_uapi.h.
 const (
-	NPUCtlDevPath = "/dev/zx279133-ctl"
-	NPUCtlVersion = 2
-	NPUCtlMagic   = uintptr('N') // 0x4e (FG-PRISM3-22 / FG-PRISM3-44)
+	NPUCtlDevPathNNP = "/dev/nnp"
+	NPUCtlDevPath    = "/dev/zx279133-ctl"
+	NPUCtlVersion    = 2
+	NPUCtlMagic      = uintptr('N') // 0x4e (accepted on both /dev/nnp and legacy /dev/zx279133-ctl)
 
 	NPUTunV2OpApplyFull   = 1
 	NPUTunV2OpUpdatePorts = 2
