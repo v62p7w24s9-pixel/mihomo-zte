@@ -44,8 +44,8 @@ const (
 	DefaultArenaSize      = 2 * 1024 * 1024 // 32 * 64 KiB concurrent zero-copy slots
 	LowMemArenaSize       = 512 * 1024      // 256 MiB routers (e.g. F7005MV3)
 	LowMemThresholdKiB    = 384 * 1024      // < 384 MiB MemTotal -> LowMemArenaSize
-	DefaultMinHWBytes     = 128             // < 128B uses software cipher.AEAD (0 syscall)
-	SingleQueueMinHWBytes = 128             // ZX279133S PD0 1Q-Mux threshold (Cached Arena + 0-IRQ spin beats SW >= 64-128B)
+	DefaultMinHWBytes     = 256             // < 128B uses software cipher.AEAD (0 syscall)
+	SingleQueueMinHWBytes = 256             // ZX279133S PD0 1Q-Mux threshold (Cached Arena + 0-IRQ spin beats SW >= 64-128B)
 	gcRetryCooldown       = 5 * time.Second
 	gcmTagSize            = 16
 	gcmStandardNonceSz    = 12

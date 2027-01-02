@@ -22,13 +22,28 @@ const (
 	FPGARegRxDataCount uint16 = 0x0010
 	FPGARegScratch     uint16 = 0x0020
 
-	fpgaScratchMagic uint32 = 0x5a54e90c
+	fpgaScratchMagic   uint32 = 0x5a54e90c
 	FPGARegCryptoCap   uint16 = 0x0030
+	FPGARegXADCTemp    uint16 = 0x0058
+	FPGARegXADCVolt1   uint16 = 0x005c
+	FPGARegXADCVolt2   uint16 = 0x0060
+	FPGARegVIPOpsDone  uint16 = 0x0064
+	FPGARegQUICHPOps   uint16 = 0x0068
 	FPGARegKeyDataBase uint16 = 0x0100
 	FPGARegKeyMeta     uint16 = 0x0120
 
 	FPGAMagicVerM3 uint32 = 0xa7e50003
 	FPGAMagicVerM4 uint32 = 0xa7e50004
+	FPGAMagicVerM5 uint32 = 0xa7e50005
+
+	FPGACapXADC    uint32 = 1 << 24
+	FPGACapVIPLane uint32 = 1 << 25
+	FPGACapQUICHP  uint32 = 1 << 26
+
+	FPGABatchFlagVIP    uint8 = 0x02
+	FPGAJobFlagVIP      uint8 = 0x02
+	FPGAJobFlagQUIC1RTT uint8 = 0x10
+	FPGAVIPMaxBytes           = 512
 
 	FPGAAlgAES128GCM        uint8 = 0
 	FPGAAlgAES256GCM        uint8 = 1
@@ -130,19 +145,23 @@ func resolveFPGADstMAC() [6]byte {
 
 // FPGAJob represents a single AEAD encrypt/decrypt job inside a Mode B 0x88B5 frame.
 type FPGAJob struct {
-	KeyID   uint16
-	Alg     uint8
-	Decrypt bool
-	Nonce   [12]byte
-	AAD     []byte
-	Data    []byte // Plaintext on Encrypt; Ciphertext (without 16B tag) on Decrypt
-	Tag     [16]byte
-	Ctx     uint32
+	KeyID      uint16
+	Alg        uint8
+	Decrypt    bool
+	JobFlags   uint8  // FPGAJobFlagQUIC1RTT | FPGAJobFlagVIP
+	PNOffset   uint8  // QUIC 1-RTT PN offset (1..60)
+	ExpectedPN uint32 // QUIC 1-RTT expected_pn[31:0] on RX decrypt
+	Nonce      [12]byte
+	AAD        []byte
+	Data       []byte // Plaintext on Encrypt; Ciphertext (or [MaskedPN||CT] on QUIC RX)
+	Tag        [16]byte
+	Ctx        uint32
 
 	// Populated from FPGA reply frame:
-	OutData []byte // Caller-supplied destination slice (len == len(Data))
-	OutTag  [16]byte
-	Status  uint8
+	OutHeader []byte // Optional destination for protected/unprotected QUIC header
+	OutData   []byte // Caller-supplied destination slice (len == len(Data))
+	OutTag    [16]byte
+	Status    uint8
 }
 
 func fpgaJobWireSize(aadLen, dataLen int) int {
@@ -194,23 +213,41 @@ func EncodeFPGABatchFrame(dst []byte, dstMAC, srcMAC [6]byte, batchID uint16, jo
 	dst[21] = 0
 
 	off := FPGABatchHeaderLen
+	anyVIP := false
 	for i := range jobs {
 		j := &jobs[i]
 		wlen := fpgaJobWireSize(len(j.AAD), len(j.Data))
 		if off+wlen > FPGAMaxFrameLen {
 			return 0, ErrInvalidArg
 		}
+		isQUIC := (j.JobFlags & FPGAJobFlagQUIC1RTT) != 0
+		if (j.JobFlags & FPGAJobFlagVIP) != 0 {
+			anyVIP = true
+		}
 		op := j.Alg & 0x0f
 		if j.Decrypt {
 			op |= 0x80
 		}
+		if isQUIC {
+			op |= FPGAJobFlagQUIC1RTT
+		}
+		reqB3 := uint8(0)
+		ctx := j.Ctx
+		if isQUIC {
+			reqB3 = j.PNOffset
+			if j.Decrypt {
+				ctx = j.ExpectedPN
+			} else {
+				ctx = 0
+			}
+		}
 		binary.BigEndian.PutUint16(dst[off+0:off+2], j.KeyID)
 		dst[off+2] = op
-		dst[off+3] = 0
+		dst[off+3] = reqB3
 		binary.BigEndian.PutUint16(dst[off+4:off+6], uint16(len(j.AAD)))
 		binary.BigEndian.PutUint16(dst[off+6:off+8], uint16(len(j.Data)))
 		copy(dst[off+8:off+20], j.Nonce[:])
-		binary.BigEndian.PutUint32(dst[off+20:off+24], j.Ctx)
+		binary.BigEndian.PutUint32(dst[off+20:off+24], ctx)
 		off += FPGAJobHeaderLen
 
 		if len(j.AAD) > 0 {
@@ -233,6 +270,9 @@ func EncodeFPGABatchFrame(dst []byte, dstMAC, srcMAC [6]byte, batchID uint16, jo
 			clear(dst[off : off+pad])
 			off += pad
 		}
+	}
+	if anyVIP || off <= 576 {
+		dst[19] |= FPGABatchFlagVIP
 	}
 	if off < FPGAMinFrameLen {
 		clear(dst[off:FPGAMinFrameLen])
@@ -267,9 +307,23 @@ func DecodeFPGABatchReply(rx []byte, jobs []FPGAJob) (batchID uint16, ok bool) {
 			return batchID, false
 		}
 		j.Status = rx[off+3]
-		dOff := off + FPGAJobHeaderLen + aadLen
-		if j.Status == 0 && dataLen > 0 && len(j.OutData) >= dataLen {
-			copy(j.OutData[:dataLen], rx[dOff:dOff+dataLen])
+		aOff := off + FPGAJobHeaderLen
+		dOff := aOff + aadLen
+		isQUIC := (j.JobFlags & FPGAJobFlagQUIC1RTT) != 0
+		if j.Status == 0 {
+			if isQUIC && aadLen > 0 && len(j.OutHeader) >= aadLen {
+				copy(j.OutHeader[:aadLen], rx[aOff:aOff+aadLen])
+			}
+			if dataLen > 0 && len(j.OutData) >= dataLen {
+				copy(j.OutData[:dataLen], rx[dOff:dOff+dataLen])
+			}
+		} else if j.Decrypt && isQUIC {
+			if aadLen > 0 && len(j.OutHeader) >= aadLen {
+				clear(j.OutHeader[:aadLen])
+			}
+			if dataLen > 0 && len(j.OutData) >= dataLen {
+				clear(j.OutData[:dataLen])
+			}
 		}
 		copy(j.OutTag[:], rx[dOff+dataLen:dOff+dataLen+FPGATagLen])
 		off += wlen
@@ -307,7 +361,40 @@ type FPGATelemetrySnapshot struct {
 	CoalescedFrames  uint64   `json:"coalesced_frames"`
 	CoalescedJobs    uint64   `json:"coalesced_jobs"`
 	MaxBatchJobs     uint64   `json:"max_batch_jobs"`
-	Timeouts         uint64   `json:"timeouts"`
-	AESGCM           AlgStats `json:"aes_gcm"`
-	ChaCha20Poly1305 AlgStats `json:"chacha20_poly1305"`
+	Timeouts               uint64   `json:"timeouts"`
+	RingActive             bool     `json:"ring_active"`
+	RingZeroSyscallBatches uint64   `json:"ring_zero_syscall_batches"`
+	VIPShortOps            uint64   `json:"vip_short_ops"`
+	QUIC1RTTHWPkts         uint64   `json:"quic_1rtt_hw_pkts"`
+	QUIC1RTTHWBytes        uint64   `json:"quic_1rtt_hw_bytes"`
+	QUIC1RTTSWFBPkts       uint64   `json:"quic_1rtt_sw_fallbacks"`
+	TempC                  float64  `json:"temp_c,omitempty"`
+	TempMaxC               float64  `json:"temp_max_c,omitempty"`
+	VCCIntMV               int      `json:"vccint_mv,omitempty"`
+	VCCAuxMV               int      `json:"vccaux_mv,omitempty"`
+	VCCBramMV              int      `json:"vccbram_mv,omitempty"`
+	OTAlarm                bool     `json:"ot_alarm,omitempty"`
+	AESGCM                 AlgStats `json:"aes_gcm"`
+	ChaCha20Poly1305       AlgStats `json:"chacha20_poly1305"`
+}
+
+// DecodeXADCTelemetry converts Xilinx 7-Series XADC raw 12-bit register values
+// (0x0058 REG_XADC_TEMP, 0x005C REG_XADC_VOLT1, 0x0060 REG_XADC_VOLT2) into
+// rounded 0.1 C die temperatures and millivolt rail readings (UG480).
+func DecodeXADCTelemetry(tempRaw, volt1Raw, volt2Raw uint32) (tempC, tempMaxC float64, vccIntMV, vccAuxMV, vccBramMV int, otAlarm bool) {
+	curCode := tempRaw & 0xfff
+	maxCode := (tempRaw >> 16) & 0xfff
+	if curCode != 0 {
+		rawC := float64(curCode)*503.975/4096.0 - 273.15
+		tempC = float64(int(rawC*10.0+0.5)) / 10.0
+	}
+	if maxCode != 0 {
+		rawMaxC := float64(maxCode)*503.975/4096.0 - 273.15
+		tempMaxC = float64(int(rawMaxC*10.0+0.5)) / 10.0
+	}
+	vccIntMV = int(((volt1Raw&0xfff)*3000 + 2048) >> 12)
+	vccAuxMV = int((((volt1Raw>>16)&0xfff)*3000 + 2048) >> 12)
+	vccBramMV = int(((volt2Raw&0xfff)*3000 + 2048) >> 12)
+	otAlarm = (tempRaw & (1 << 31)) != 0
+	return
 }

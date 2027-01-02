@@ -17,7 +17,7 @@
 
 1. **Xilinx Artix-7 `XC7A100T` 独立 FPGA（`Mode B 0x88B5`，`/dev/zte-fpga-crypto`）**：
    - 通过主板内部 `2500BASE-X` (`fpga0`) 高速 SerDes 总线直连 125 MHz 硬件 AEAD 流水线。
-   - 采用 `1 MiB` 零拷贝 `mmap` DMA 共享内存池、500 个硬件 BRAM 密钥槽、16 作业异步聚帧批处理以及最大 `64 KiB` 超大包分片续传。
+   - `v3.0.0`（`0xa7e50005`）：升级 **2 MiB 仿 `io_uring` 无锁 `SQ/CQ` 共享内存环**（空载单包往返 **`3.72 µs`**、单包 MTU **`1,659 Mbps`**、内核 `arena_owner` 多进程独占保护）、**`QUIC 1-RTT`（`Hysteria2` / `TUIC v5`）RFC 9001 §5.4 包头掩码 + 包号还原 + AEAD 单趟一体化硬件卸载**（GSO 批吞吐 **`2,023 Mbps`** / 单趟 **`940 Mbps`**，完整兼容 §6.1 `KeyUpdate` 密钥轮转）、**`<= 512 B` 独立短包 VIP 硅片快车道** + 三级包长智能分流（`< 256 B` L1 栈内直算）、**片上 `XADC` 实时核心温度与三路电压遥测**、500 硬件密钥槽及 `64 KiB` 超大包续传。
    - 全硬件加速 **`ChaCha20-Poly1305`**、**`AES-128-GCM`** 与 **`AES-256-GCM`**，并支持在线热重载 FPGA 比特流时自动无缝回退软解密（0 断流）。
 2. **中兴 BTTL SEC 硬件密码引擎（`/dev/zx279133-sec`）**：
    - 多 PD 独立硬件队列池（`PD1` / `PD2`）、1024 个持久硬件会话槽、防内存碎片自适应 DMA Arena（512MB 机型自动选用 `512 KiB` order-7，1GB 内存 G100 自动选用 `2 MiB`）、内核 `kTLS TX/RX` 卸载，并与 Artix-7 FPGA 按 **3:1 动态双擎协同分流** AES-GCM 流量。

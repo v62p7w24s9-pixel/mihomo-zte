@@ -22,6 +22,7 @@ const (
 	fpgaIocSubmitBatch uintptr = 0xc0105a04
 	fpgaIocSubmitAsync uintptr = 0xc0105a05
 	fpgaIocReap        uintptr = 0xc0105a06
+	fpgaIocRingKick    uintptr = 0x40045a09
 
 	fpgaCapRing8     uint32 = 1 << 4
 	fpgaCapCont64K   uint32 = 1 << 5
@@ -71,8 +72,11 @@ type fpgaKernelJobDesc struct {
 	Decrypt  uint8
 	Nonce    [12]byte
 	Tag      [16]byte
-	Status   uint8
-	Reserved [7]byte
+	Status    uint8
+	JobFlags  uint8
+	PNOffset  uint8
+	Reserved0 uint8
+	QuicExpPN uint32
 }
 
 type fpgaKernelBatchReq struct {
@@ -107,6 +111,7 @@ type fpgaArenaDevice struct {
 	arena    []byte
 	info     fpgaKernelInfo
 	freeMask atomic.Uint32
+	ring     *fpgaShmRing
 	closeMu  sync.Mutex
 	closed     bool
 	submitHook      func([]fpgaKernelJobDesc) error
@@ -160,6 +165,7 @@ func openFPGAArenaDevice() (*fpgaArenaDevice, error) {
 		mask = (uint32(1) << info.NumSlots) - 1
 	}
 	d.freeMask.Store(mask)
+	d.initShmRing()
 	return d, nil
 }
 
@@ -198,8 +204,33 @@ func (d *fpgaArenaDevice) MaxRecordBytes() int {
 	return FPGAMaxSingleJobData
 }
 
-// TryAcquireSlot claims one 64 KiB cached Arena slot lock-free.
+// TryAcquireSlot claims one bulk/general 64 KiB Arena slot lock-free (reserving top 2 slots on 30-slot v3 Arena for VIP Express).
 func (d *fpgaArenaDevice) TryAcquireSlot() (slotOff uint32, slotBuf []byte, ok bool) {
+	if d == nil || len(d.arena) == 0 {
+		return 0, nil, false
+	}
+	bulkMask := uint32(0xffffffff)
+	if d.info.NumSlots > 4 {
+		bulkMask = (uint32(1) << (d.info.NumSlots - 2)) - 1
+	}
+	for {
+		cur := d.freeMask.Load()
+		cand := cur & bulkMask
+		if cand == 0 {
+			return 0, nil, false
+		}
+		idx := uint32(bits.TrailingZeros32(cand))
+		bit := uint32(1) << idx
+		if d.freeMask.CompareAndSwap(cur, cur&^bit) {
+			off := idx * d.info.SlotSize
+			end := off + d.info.SlotSize
+			return off, d.arena[off:end], true
+		}
+	}
+}
+
+// TryAcquireVIPSlot claims a reserved high-priority 64 KiB Arena slot from the top of the pool.
+func (d *fpgaArenaDevice) TryAcquireVIPSlot() (slotOff uint32, slotBuf []byte, ok bool) {
 	if d == nil || len(d.arena) == 0 {
 		return 0, nil, false
 	}
@@ -208,7 +239,7 @@ func (d *fpgaArenaDevice) TryAcquireSlot() (slotOff uint32, slotBuf []byte, ok b
 		if cur == 0 {
 			return 0, nil, false
 		}
-		idx := uint32(bits.TrailingZeros32(cur))
+		idx := uint32(31 - bits.LeadingZeros32(cur))
 		bit := uint32(1) << idx
 		if d.freeMask.CompareAndSwap(cur, cur&^bit) {
 			off := idx * d.info.SlotSize
@@ -340,6 +371,11 @@ func (d *fpgaArenaDevice) SubmitDescs(descs []fpgaKernelJobDesc) error {
 	}
 	if d.submitHook != nil {
 		return d.submitHook(descs)
+	}
+	if d.ring != nil {
+		if used, rErr := d.ring.SubmitDescs(descs); used {
+			return rErr
+		}
 	}
 	breq := fpgaKernelBatchReq{
 		JobsPtr: uint64(uintptr(unsafe.Pointer(&descs[0]))),

@@ -11,6 +11,12 @@ const (
 	fpgaArenaSmallBypassBytes = 256
 	fpgaArenaMinHWBytes       = 64
 	fpgaArenaMaxSSChunks      = 64
+	fpgaMaxCoalLeaders        = 2
+	fpgaMaxVIPLeaders         = 2
+	fpgaMaxCoalJobsPerFrame   = 24
+	fpgaMaxCoalBurstFrames    = 8
+	fpgaMaxCoalTotalJobs      = 64
+	fpgaMaxVIPFrameLen        = 576
 )
 
 type fpgaCoalItem struct {
@@ -25,6 +31,10 @@ var fpgaCoalPool = sync.Pool{
 	},
 }
 
+// submitArenaCoalesced implements Zero-Wait 3-Lane Work-Conserving Dispatch:
+//   1. Oversize bulk (>1840B multi-frame continuation): runs directly on 0xa000 without blocking SQ/CQ queues;
+//   2. VIP Express (<=512B, wire <=576B): dedicated lock-free VIP slots & banks (spills to Main 6-lane engine under flood);
+//   3. Main SQ/CQ Ring Coalescer: 4 parallel leaders x 5-frame multi-SQE bursts keeping all 16 OOO hardware slots fed.
 func (e *FPGAEngine) submitArenaCoalesced(job *FPGAJob) error {
 	if e == nil || e.arena == nil {
 		return ErrUnavailable
@@ -32,9 +42,45 @@ func (e *FPGAEngine) submitArenaCoalesced(job *FPGAJob) error {
 	if e.inCooldown() {
 		return ErrUnavailable
 	}
+	if len(job.Data) <= FPGAVIPMaxBytes {
+		job.JobFlags |= FPGAJobFlagVIP
+	}
+
+	singleWire := FPGABatchHeaderLen + fpgaJobWireSize(len(job.AAD), len(job.Data))
+	if len(job.AAD) > 1800 || len(job.Data) > 1840 || len(job.AAD)+len(job.Data) > 1880 || singleWire > FPGAMaxFrameLen {
+		return e.runArenaSingleLarge(job)
+	}
+
+	if len(job.Data) <= FPGAVIPMaxBytes && singleWire <= fpgaMaxVIPFrameLen && e.largeActive.Load() > 0 {
+		e.vipMu.Lock()
+		if e.vipActive < fpgaMaxVIPLeaders {
+			e.vipActive++
+			e.arenaBusy.Add(1)
+			e.vipMu.Unlock()
+			return e.driveVIPLeaderLoop(job)
+		}
+		if len(e.vipQueue) < 4 {
+			it := fpgaCoalPool.Get().(*fpgaCoalItem)
+			it.job = *job
+			it.err = nil
+			e.vipQueue = append(e.vipQueue, it)
+			e.vipMu.Unlock()
+
+			<-it.done
+			*job = it.job
+			err := it.err
+			it.job = FPGAJob{}
+			fpgaCoalPool.Put(it)
+			return err
+		}
+		// Small-packet flood (>4 queued on 1-lane VIP): spill seamlessly to 6-lane Main ring coalescer!
+		e.vipMu.Unlock()
+	}
 
 	e.coalMu.Lock()
-	if e.coalLeader {
+	spawnMore := e.coalActive == 0 ||
+		(e.coalActive < fpgaMaxCoalLeaders && len(e.coalQueue) >= 1)
+	if !spawnMore {
 		it := fpgaCoalPool.Get().(*fpgaCoalItem)
 		it.job = *job
 		it.err = nil
@@ -48,20 +94,17 @@ func (e *FPGAEngine) submitArenaCoalesced(job *FPGAJob) error {
 		fpgaCoalPool.Put(it)
 		return err
 	}
-	e.coalLeader = true
+	e.coalActive++
 	e.arenaBusy.Add(1)
 	e.coalMu.Unlock()
 
-	defer func() {
-		e.arenaBusy.Add(-1)
-	}()
+	defer e.arenaBusy.Add(-1)
 
-	leadErr := e.runArenaLeaderBatch(job)
-
+	leadErr := e.runArenaLeaderBatch(job, false)
 	for {
 		e.coalMu.Lock()
 		if len(e.coalQueue) == 0 {
-			e.coalLeader = false
+			e.coalActive--
 			e.coalMu.Unlock()
 			return leadErr
 		}
@@ -71,13 +114,137 @@ func (e *FPGAEngine) submitArenaCoalesced(job *FPGAJob) error {
 		e.coalQueue = e.coalQueue[:len(e.coalQueue)-1]
 		e.coalMu.Unlock()
 
-		nextLead.err = e.runArenaLeaderBatch(&nextLead.job)
+		nextLead.err = e.runArenaLeaderBatch(&nextLead.job, false)
 		nextLead.done <- struct{}{}
 	}
 }
 
-func (e *FPGAEngine) runArenaLeaderBatch(first *FPGAJob) error {
+func (e *FPGAEngine) driveVIPLeaderLoop(first *FPGAJob) error {
+	defer e.arenaBusy.Add(-1)
+	leadErr := e.runArenaLeaderBatch(first, true)
+	for {
+		e.vipMu.Lock()
+		if len(e.vipQueue) == 0 {
+			e.vipActive--
+			e.vipMu.Unlock()
+			return leadErr
+		}
+		nextLead := e.vipQueue[0]
+		copy(e.vipQueue, e.vipQueue[1:])
+		e.vipQueue[len(e.vipQueue)-1] = nil
+		e.vipQueue = e.vipQueue[:len(e.vipQueue)-1]
+		e.vipMu.Unlock()
+
+		nextLead.err = e.runArenaLeaderBatch(&nextLead.job, true)
+		nextLead.done <- struct{}{}
+	}
+}
+
+func (e *FPGAEngine) runArenaSingleLarge(j *FPGAJob) error {
 	slotOff, slotBuf, ok := e.arena.TryAcquireSlot()
+	if !ok {
+		return ErrUnavailable
+	}
+	defer e.arena.ReleaseSlot(slotOff)
+
+	need := len(j.AAD) + len(j.Data)
+	if need > len(slotBuf) {
+		return ErrInvalidArg
+	}
+	e.arenaBusy.Add(1)
+	e.largeActive.Add(1)
+	defer func() {
+		e.largeActive.Add(-1)
+		e.arenaBusy.Add(-1)
+	}()
+
+	var descs [1]fpgaKernelJobDesc
+	var aadRel, dataRel int
+	descs[0], aadRel, dataRel, _ = packJobIntoArenaSlot(j, slotOff, slotBuf, 0)
+	if err := e.arena.SubmitDescs(descs[:]); err != nil {
+		e.recordWindowError()
+		return err
+	}
+	e.recordWindowSuccess(1, 1, 1)
+	unpackJobFromArenaSlot(j, &descs[0], slotBuf, aadRel, dataRel)
+	return nil
+}
+
+func packJobIntoArenaSlot(j *FPGAJob, slotOff uint32, slotBuf []byte, off int) (desc fpgaKernelJobDesc, aadRel, dataRel, nextOff int) {
+	aadRel = off
+	var aOff uint32
+	if len(j.AAD) > 0 {
+		aOff = slotOff + uint32(off)
+		copy(slotBuf[off:off+len(j.AAD)], j.AAD)
+		off += len(j.AAD)
+	}
+	dataRel = off
+	dOff := slotOff + uint32(off)
+	if len(j.Data) > 0 {
+		copy(slotBuf[off:off+len(j.Data)], j.Data)
+		off += len(j.Data)
+	}
+	jf := j.JobFlags
+	if len(j.Data) <= FPGAVIPMaxBytes {
+		jf |= FPGAJobFlagVIP
+	}
+	desc = fpgaKernelJobDesc{
+		AADOff:    aOff,
+		InOff:     dOff,
+		OutOff:    dOff,
+		KeyID:     j.KeyID,
+		AADLen:    uint16(len(j.AAD)),
+		DataLen:   uint16(len(j.Data)),
+		Alg:       j.Alg,
+		JobFlags:  jf,
+		PNOffset:  j.PNOffset,
+		QuicExpPN: j.ExpectedPN,
+	}
+	if j.Decrypt {
+		desc.Decrypt = 1
+		desc.Tag = j.Tag
+	}
+	copy(desc.Nonce[:], j.Nonce[:])
+	return desc, aadRel, dataRel, off
+}
+
+func unpackJobFromArenaSlot(j *FPGAJob, desc *fpgaKernelJobDesc, slotBuf []byte, aadRel, dataRel int) {
+	j.Status = desc.Status
+	isQUIC := (j.JobFlags & FPGAJobFlagQUIC1RTT) != 0
+	if j.Status == 0 {
+		if isQUIC && len(j.AAD) > 0 && len(j.OutHeader) >= len(j.AAD) {
+			copy(j.OutHeader[:len(j.AAD)], slotBuf[aadRel:aadRel+len(j.AAD)])
+		}
+		if len(j.Data) > 0 && len(j.OutData) >= len(j.Data) {
+			copy(j.OutData[:len(j.Data)], slotBuf[dataRel:dataRel+len(j.Data)])
+		}
+		if !j.Decrypt {
+			j.OutTag = desc.Tag
+		}
+		if (desc.JobFlags & FPGAJobFlagVIP) != 0 {
+			fpgaStats.vipShortOps.Add(1)
+		}
+	} else if j.Decrypt && isQUIC {
+		if len(j.AAD) > 0 && len(j.OutHeader) >= len(j.AAD) {
+			clear(j.OutHeader[:len(j.AAD)])
+		}
+		if len(j.Data) > 0 && len(j.OutData) >= len(j.Data) {
+			clear(j.OutData[:len(j.Data)])
+		}
+	}
+}
+
+func (e *FPGAEngine) runArenaLeaderBatch(first *FPGAJob, vipLane bool) error {
+	var (
+		slotOff uint32
+		slotBuf []byte
+		ok      bool
+	)
+	if vipLane {
+		slotOff, slotBuf, ok = e.arena.TryAcquireVIPSlot()
+	} else {
+		slotOff, slotBuf, ok = e.arena.TryAcquireSlot()
+	}
 	if !ok {
 		return ErrUnavailable
 	}
@@ -89,78 +256,83 @@ func (e *FPGAEngine) runArenaLeaderBatch(first *FPGAJob) error {
 		return ErrInvalidArg
 	}
 
-	var batch [32]*fpgaCoalItem
-	var descs [32]fpgaKernelJobDesc
-	var dataOffs [32]int
+	var batch [fpgaMaxCoalTotalJobs]*fpgaCoalItem
+	var descs [fpgaMaxCoalTotalJobs]fpgaKernelJobDesc
+	var aadOffs [fpgaMaxCoalTotalJobs]int
+	var dataOffs [fpgaMaxCoalTotalJobs]int
 
 	off := 0
-	aadOff0 := uint32(0)
-	if len(first.AAD) > 0 {
-		aadOff0 = slotOff + uint32(off)
-		copy(slotBuf[off:off+len(first.AAD)], first.AAD)
-		off += len(first.AAD)
+	descs[0], aadOffs[0], dataOffs[0], off = packJobIntoArenaSlot(first, slotOff, slotBuf, off)
+	curFrameWire := FPGABatchHeaderLen + fpgaJobWireSize(len(first.AAD), len(first.Data))
+	curFrameJobs := 1
+	nFrames := 1
+	maxJobs := fpgaMaxCoalJobsPerFrame
+	maxFrames := 1
+	frameCap := FPGAMaxFrameLen
+	if vipLane {
+		frameCap = fpgaMaxVIPFrameLen
+		if e.arena.RingActive() {
+			maxFrames = 2
+		}
+	} else if e.arena.RingActive() {
+		maxJobs = fpgaMaxCoalTotalJobs
+		maxFrames = fpgaMaxCoalBurstFrames
 	}
-	inOff0 := slotOff + uint32(off)
-	dataOffs[0] = off
-	if len(first.Data) > 0 {
-		copy(slotBuf[off:off+len(first.Data)], first.Data)
-		off += len(first.Data)
-	}
-	descs[0] = fpgaKernelJobDesc{
-		AADOff:  aadOff0,
-		InOff:   inOff0,
-		OutOff:  inOff0,
-		KeyID:   first.KeyID,
-		AADLen:  uint16(len(first.AAD)),
-		DataLen: uint16(len(first.Data)),
-		Alg:     first.Alg,
-	}
-	if first.Decrypt {
-		descs[0].Decrypt = 1
-		descs[0].Tag = first.Tag
-	}
-	copy(descs[0].Nonce[:], first.Nonce[:])
 
 	cnt := 1
-	e.coalMu.Lock()
-	for len(e.coalQueue) > 0 && cnt < len(descs) {
-		cand := e.coalQueue[0]
-		cNeed := len(cand.job.AAD) + len(cand.job.Data)
-		if off+cNeed > slotCap {
-			break
+	if vipLane {
+		e.vipMu.Lock()
+		for len(e.vipQueue) > 0 && cnt < maxJobs {
+			cand := e.vipQueue[0]
+			cNeed := len(cand.job.AAD) + len(cand.job.Data)
+			cWire := fpgaJobWireSize(len(cand.job.AAD), len(cand.job.Data))
+			if off+cNeed > slotCap {
+				break
+			}
+			if curFrameWire+cWire <= frameCap && curFrameJobs < fpgaMaxCoalJobsPerFrame {
+				curFrameWire += cWire
+				curFrameJobs++
+			} else if nFrames < maxFrames && FPGABatchHeaderLen+cWire <= frameCap {
+				nFrames++
+				curFrameWire = FPGABatchHeaderLen + cWire
+				curFrameJobs = 1
+			} else {
+				break
+			}
+			e.vipQueue[0] = nil
+			e.vipQueue = e.vipQueue[1:]
+			batch[cnt] = cand
+			descs[cnt], aadOffs[cnt], dataOffs[cnt], off = packJobIntoArenaSlot(&cand.job, slotOff, slotBuf, off)
+			cnt++
 		}
-		e.coalQueue = e.coalQueue[1:]
-		batch[cnt] = cand
-
-		var aOff uint32
-		if len(cand.job.AAD) > 0 {
-			aOff = slotOff + uint32(off)
-			copy(slotBuf[off:off+len(cand.job.AAD)], cand.job.AAD)
-			off += len(cand.job.AAD)
+		e.vipMu.Unlock()
+	} else {
+		e.coalMu.Lock()
+		for len(e.coalQueue) > 0 && cnt < maxJobs {
+			cand := e.coalQueue[0]
+			cNeed := len(cand.job.AAD) + len(cand.job.Data)
+			cWire := fpgaJobWireSize(len(cand.job.AAD), len(cand.job.Data))
+			if off+cNeed > slotCap {
+				break
+			}
+			if curFrameWire+cWire <= frameCap && curFrameJobs < fpgaMaxCoalJobsPerFrame {
+				curFrameWire += cWire
+				curFrameJobs++
+			} else if nFrames < maxFrames && FPGABatchHeaderLen+cWire <= frameCap {
+				nFrames++
+				curFrameWire = FPGABatchHeaderLen + cWire
+				curFrameJobs = 1
+			} else {
+				break
+			}
+			e.coalQueue[0] = nil
+			e.coalQueue = e.coalQueue[1:]
+			batch[cnt] = cand
+			descs[cnt], aadOffs[cnt], dataOffs[cnt], off = packJobIntoArenaSlot(&cand.job, slotOff, slotBuf, off)
+			cnt++
 		}
-		dOff := slotOff + uint32(off)
-		dataOffs[cnt] = off
-		if len(cand.job.Data) > 0 {
-			copy(slotBuf[off:off+len(cand.job.Data)], cand.job.Data)
-			off += len(cand.job.Data)
-		}
-		descs[cnt] = fpgaKernelJobDesc{
-			AADOff:  aOff,
-			InOff:   dOff,
-			OutOff:  dOff,
-			KeyID:   cand.job.KeyID,
-			AADLen:  uint16(len(cand.job.AAD)),
-			DataLen: uint16(len(cand.job.Data)),
-			Alg:     cand.job.Alg,
-		}
-		if cand.job.Decrypt {
-			descs[cnt].Decrypt = 1
-			descs[cnt].Tag = cand.job.Tag
-		}
-		copy(descs[cnt].Nonce[:], cand.job.Nonce[:])
-		cnt++
+		e.coalMu.Unlock()
 	}
-	e.coalMu.Unlock()
 
 	err := e.arena.SubmitDescs(descs[:cnt])
 	if err != nil {
@@ -172,30 +344,12 @@ func (e *FPGAEngine) runArenaLeaderBatch(first *FPGAJob) error {
 		return err
 	}
 
-	e.recordWindowSuccess(1, cnt, cnt)
-
-	first.Status = descs[0].Status
-	if first.Status == 0 {
-		if len(first.Data) > 0 && len(first.OutData) >= len(first.Data) {
-			copy(first.OutData[:len(first.Data)], slotBuf[dataOffs[0]:dataOffs[0]+len(first.Data)])
-		}
-		if !first.Decrypt {
-			first.OutTag = descs[0].Tag
-		}
-	}
+	e.recordWindowSuccess(nFrames, cnt, cnt)
+	unpackJobFromArenaSlot(first, &descs[0], slotBuf, aadOffs[0], dataOffs[0])
 
 	for i := 1; i < cnt; i++ {
 		it := batch[i]
-		it.job.Status = descs[i].Status
-		if it.job.Status == 0 {
-			dLen := len(it.job.Data)
-			if dLen > 0 && len(it.job.OutData) >= dLen {
-				copy(it.job.OutData[:dLen], slotBuf[dataOffs[i]:dataOffs[i]+dLen])
-			}
-			if !it.job.Decrypt {
-				it.job.OutTag = descs[i].Tag
-			}
-		}
+		unpackJobFromArenaSlot(&it.job, &descs[i], slotBuf, aadOffs[i], dataOffs[i])
 		it.err = nil
 		it.done <- struct{}{}
 	}
@@ -211,6 +365,7 @@ func (e *FPGAEngine) submitJobsViaArena(jobs []FPGAJob) error {
 
 	slotCap := len(slotBuf)
 	var descs [fpgaArenaMaxSSChunks]fpgaKernelJobDesc
+	var aadOffs [fpgaArenaMaxSSChunks]int
 	var dataOffs [fpgaArenaMaxSSChunks]int
 
 	idx := 0
@@ -227,32 +382,7 @@ func (e *FPGAEngine) submitJobsViaArena(jobs []FPGAJob) error {
 			if cnt > 0 && off+need > slotCap {
 				break
 			}
-			var aOff uint32
-			if len(j.AAD) > 0 {
-				aOff = slotOff + uint32(off)
-				copy(slotBuf[off:off+len(j.AAD)], j.AAD)
-				off += len(j.AAD)
-			}
-			dOff := slotOff + uint32(off)
-			dataOffs[cnt] = off
-			if len(j.Data) > 0 {
-				copy(slotBuf[off:off+len(j.Data)], j.Data)
-				off += len(j.Data)
-			}
-			descs[cnt] = fpgaKernelJobDesc{
-				AADOff:  aOff,
-				InOff:   dOff,
-				OutOff:  dOff,
-				KeyID:   j.KeyID,
-				AADLen:  uint16(len(j.AAD)),
-				DataLen: uint16(len(j.Data)),
-				Alg:     j.Alg,
-			}
-			if j.Decrypt {
-				descs[cnt].Decrypt = 1
-				descs[cnt].Tag = j.Tag
-			}
-			copy(descs[cnt].Nonce[:], j.Nonce[:])
+			descs[cnt], aadOffs[cnt], dataOffs[cnt], off = packJobIntoArenaSlot(j, slotOff, slotBuf, off)
 			cnt++
 			idx++
 		}
@@ -262,16 +392,7 @@ func (e *FPGAEngine) submitJobsViaArena(jobs []FPGAJob) error {
 		}
 		e.recordWindowSuccess(1, cnt, cnt)
 		for k := 0; k < cnt; k++ {
-			j := &jobs[start+k]
-			j.Status = descs[k].Status
-			if j.Status == 0 {
-				if len(j.Data) > 0 && len(j.OutData) >= len(j.Data) {
-					copy(j.OutData[:len(j.Data)], slotBuf[dataOffs[k]:dataOffs[k]+len(j.Data)])
-				}
-				if !j.Decrypt {
-					j.OutTag = descs[k].Tag
-				}
-			}
+			unpackJobFromArenaSlot(&jobs[start+k], &descs[k], slotBuf, aadOffs[k], dataOffs[k])
 		}
 	}
 	return nil

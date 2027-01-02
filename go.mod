@@ -153,3 +153,5 @@ replace google.golang.org/protobuf => github.com/metacubex/protobuf-go v0.0.0-20
 require zte/zx279133sec v0.0.0
 
 replace zte/zx279133sec => ./third_party/go-zx279133-sec
+
+replace github.com/metacubex/quic-go => ./third_party/quic-go-zte

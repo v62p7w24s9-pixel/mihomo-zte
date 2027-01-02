@@ -17,7 +17,7 @@ It integrates the **`go-zx279133-sec`** Triple-Engine Hardware Acceleration SDK 
 
 1. **Xilinx Artix-7 `XC7A100T` FPGA (`Mode B 0x88B5`, `/dev/zte-fpga-crypto`)**:
    - 125 MHz hardware AEAD pipeline connected over the internal 2500BASE-X (`fpga0`) SerDes link.
-   - Zero-copy `1 MiB` cached `mmap` DMA Arena, 500 hardware BRAM key slots, 16-job asynchronous frame coalescing, and up to `64 KiB` multi-fragment continuation.
+   - `v3.0.0` (`0xa7e50005`): `io_uring`-style **2 MiB Lockless `SQ/CQ` Shared-Memory Ring** (`3.72 µs` single-packet latency, `1,659 Mbps` single-MTU, exclusive multi-process `arena_owner` guard), **Single-Pass RFC 9001 §5.4 `QUIC 1-RTT` (`Hysteria2` / `TUIC v5`) Header Protection + Packet-Number Decode + AEAD** (`2,023 Mbps` GSO / `940 Mbps` single-pass, constant-HP across §6.1 KeyUpdate), **Silicon Short-Packet VIP Express Lane (`<= 512 B`)**, Size-Aware 3-Tier Routing (`< 256 B` L1 bypass), **On-Die `XADC` Temperature & 3-Rail Voltage Telemetry**, 500 BRAM key slots, and up to `64 KiB` multi-fragment continuation.
    - Full hardware offload for **`ChaCha20-Poly1305`**, **`AES-128-GCM`**, and **`AES-256-GCM`**, with hitless software AEAD fallback during live FPGA bitstream hot-reloads.
 2. **ZTE BTTL SEC Crypto Engine (`/dev/zx279133-sec`)**:
    - Dedicated multi-PD hardware queue pool (`PD1` / `PD2`), 1024 persistent hardware session slots, fragmentation-safe DMA arena sizing (`512 KiB` order-7 on 512 MB RAM routers, `2 MiB` on 1 GB RAM routers), kernel `kTLS TX/RX` offload, and dynamic **3:1 dual-engine load balancing** alongside the Artix-7 FPGA.

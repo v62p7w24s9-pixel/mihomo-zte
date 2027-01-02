@@ -2,11 +2,13 @@
 package zx279133sec
 
 import (
+	"errors"
 	"crypto/aes"
 	"crypto/cipher"
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -32,8 +34,12 @@ type FPGAEngine struct {
 
 	coalMu     sync.Mutex
 	coalQueue  []*fpgaCoalItem
-	coalLeader bool
-	arenaBusy  atomic.Int32
+	vipMu      sync.Mutex
+	vipActive  int
+	vipQueue   []*fpgaCoalItem
+	coalActive int
+	arenaBusy   atomic.Int32
+	largeActive atomic.Int32
 
 	slotMu    sync.Mutex
 	slots     [FPGAModeBMaxKeySlots]fpgaShadowSlot
@@ -73,6 +79,11 @@ var (
 		coalescedJobs    atomic.Uint64
 		maxBatchJobs     atomic.Uint64
 		timeouts         atomic.Uint64
+		ringZeroSyscall  atomic.Uint64
+		vipShortOps      atomic.Uint64
+		quic1RTTHWPkts   atomic.Uint64
+		quic1RTTHWBytes  atomic.Uint64
+		quic1RTTSWFB     atomic.Uint64
 		aesGCM           atomicAlgStats
 		chacha20         atomicAlgStats
 	}
@@ -89,6 +100,11 @@ func resetFPGATelemetryCounters() {
 	fpgaStats.coalescedJobs.Store(0)
 	fpgaStats.maxBatchJobs.Store(0)
 	fpgaStats.timeouts.Store(0)
+	fpgaStats.ringZeroSyscall.Store(0)
+	fpgaStats.vipShortOps.Store(0)
+	fpgaStats.quic1RTTHWPkts.Store(0)
+	fpgaStats.quic1RTTHWBytes.Store(0)
+	fpgaStats.quic1RTTSWFB.Store(0)
 	fpgaStats.aesGCM.reset()
 	fpgaStats.chacha20.reset()
 }
@@ -129,7 +145,7 @@ func SetFPGATransportForTest(tr FPGATransport) func() {
 }
 
 func isSupportedFPGAMagicVer(ver uint32) bool {
-	return ver == FPGAMagicVerM3 || ver == FPGAMagicVerM4
+	return ver == FPGAMagicVerM3 || ver == FPGAMagicVerM4 || ver == FPGAMagicVerM5
 }
 
 // DefaultFPGAEngine probes and returns the singleton Mode B FPGAEngine when
@@ -160,6 +176,9 @@ func DefaultFPGAEngine() (*FPGAEngine, error) {
 			fpgaGlobalEngine = eng
 			fpgaProbeFailed = 0
 			return eng, nil
+		} else if errors.Is(aErr, syscall.EBUSY) || errors.Is(aErr, syscall.EAGAIN) {
+			fpgaProbeFailed = now
+			return nil, ErrUnavailable
 		}
 	}
 
@@ -519,6 +538,79 @@ func (e *FPGAEngine) freeSlot(slot uint16) {
 	}
 }
 
+// allocSlotPair allocates an adjacent (2k, 2k+1) BRAM key-slot pair for RFC 9001
+// single-pass QUIC 1-RTT offload (2k = AEAD payload key, 2k+1 = HP mask key).
+func (e *FPGAEngine) allocSlotPair(alg uint8, aeadKey, hpKey []byte) (uint16, error) {
+	if e.inCooldown() {
+		return 0, ErrUnavailable
+	}
+	_ = e.maybeRecoverAfterReset()
+
+	e.slotMu.Lock()
+	chosen := -1
+	startEven := e.nextHint &^ 1
+	for off := 0; off < FPGAModeBMaxKeySlots; off += 2 {
+		idx := (startEven + off) % FPGAModeBMaxKeySlots
+		if idx+1 < FPGAModeBMaxKeySlots && !e.slots[idx].inUse && !e.slots[idx+1].inUse {
+			chosen = idx
+			e.slots[idx].inUse = true
+			e.slots[idx].alg = alg
+			e.slots[idx].keyLen = uint8(len(aeadKey))
+			clear(e.slots[idx].key[:])
+			copy(e.slots[idx].key[:], aeadKey)
+
+			e.slots[idx+1].inUse = true
+			e.slots[idx+1].alg = alg
+			e.slots[idx+1].keyLen = uint8(len(hpKey))
+			clear(e.slots[idx+1].key[:])
+			copy(e.slots[idx+1].key[:], hpKey)
+
+			e.nextHint = (idx + 2) % FPGAModeBMaxKeySlots
+			break
+		}
+	}
+	e.slotMu.Unlock()
+
+	if chosen < 0 {
+		fpgaStats.slotFullFallback.Add(1)
+		return 0, ErrUnavailable
+	}
+
+	if err := e.writeKeyEntryHardware(uint16(chosen), alg, true, aeadKey); err != nil {
+		e.slotMu.Lock()
+		clear(e.slots[chosen].key[:])
+		clear(e.slots[chosen+1].key[:])
+		e.slots[chosen].inUse = false
+		e.slots[chosen+1].inUse = false
+		e.slotMu.Unlock()
+		e.recordWindowError()
+		return 0, err
+	}
+	if err := e.writeKeyEntryHardware(uint16(chosen+1), alg, true, hpKey); err != nil {
+		_ = e.writeKeyEntryHardware(uint16(chosen), alg, false, nil)
+		e.slotMu.Lock()
+		clear(e.slots[chosen].key[:])
+		clear(e.slots[chosen+1].key[:])
+		e.slots[chosen].inUse = false
+		e.slots[chosen+1].inUse = false
+		e.slotMu.Unlock()
+		e.recordWindowError()
+		return 0, err
+	}
+
+	if !e.scratchStamped.Load() {
+		e.stampScratchBestEffort()
+	}
+	fpgaStats.activeSlots.Add(2)
+	fpgaStats.totalAllocated.Add(2)
+	return uint16(chosen), nil
+}
+
+func (e *FPGAEngine) freeSlotPair(evenSlot uint16) {
+	e.freeSlot(evenSlot)
+	e.freeSlot(evenSlot + 1)
+}
+
 func (e *FPGAEngine) workerLoop() {
 	defer e.wg.Done()
 
@@ -752,22 +844,27 @@ func SnapshotFPGATelemetry() FPGATelemetrySnapshot {
 	policy := string(ResolveFPGAPolicy())
 	iface := resolveFPGAIface()
 	snap := FPGATelemetrySnapshot{
-		Policy:           policy,
-		Iface:            iface,
-		ActiveSlots:      fpgaStats.activeSlots.Load(),
-		MaxSlots:         FPGAModeBMaxKeySlots,
-		TotalAllocated:   fpgaStats.totalAllocated.Load(),
-		TotalReleased:    fpgaStats.totalReleased.Load(),
-		SlotFullFallback: fpgaStats.slotFullFallback.Load(),
-		KeyReprograms:    fpgaStats.keyReprograms.Load(),
-		TXFrames:         fpgaStats.txFrames.Load(),
-		RXFrames:         fpgaStats.rxFrames.Load(),
-		CoalescedFrames:  fpgaStats.coalescedFrames.Load(),
-		CoalescedJobs:    fpgaStats.coalescedJobs.Load(),
-		MaxBatchJobs:     fpgaStats.maxBatchJobs.Load(),
-		Timeouts:         fpgaStats.timeouts.Load(),
-		AESGCM:           fpgaStats.aesGCM.snapshot(),
-		ChaCha20Poly1305: fpgaStats.chacha20.snapshot(),
+		Policy:                 policy,
+		Iface:                  iface,
+		ActiveSlots:            fpgaStats.activeSlots.Load(),
+		MaxSlots:               FPGAModeBMaxKeySlots,
+		TotalAllocated:         fpgaStats.totalAllocated.Load(),
+		TotalReleased:          fpgaStats.totalReleased.Load(),
+		SlotFullFallback:       fpgaStats.slotFullFallback.Load(),
+		KeyReprograms:          fpgaStats.keyReprograms.Load(),
+		TXFrames:               fpgaStats.txFrames.Load(),
+		RXFrames:               fpgaStats.rxFrames.Load(),
+		CoalescedFrames:        fpgaStats.coalescedFrames.Load(),
+		CoalescedJobs:          fpgaStats.coalescedJobs.Load(),
+		MaxBatchJobs:           fpgaStats.maxBatchJobs.Load(),
+		Timeouts:               fpgaStats.timeouts.Load(),
+		RingZeroSyscallBatches: fpgaStats.ringZeroSyscall.Load(),
+		VIPShortOps:            fpgaStats.vipShortOps.Load(),
+		QUIC1RTTHWPkts:         fpgaStats.quic1RTTHWPkts.Load(),
+		QUIC1RTTHWBytes:        fpgaStats.quic1RTTHWBytes.Load(),
+		QUIC1RTTSWFBPkts:       fpgaStats.quic1RTTSWFB.Load(),
+		AESGCM:                 fpgaStats.aesGCM.snapshot(),
+		ChaCha20Poly1305:       fpgaStats.chacha20.snapshot(),
 	}
 	fpgaGlobalMu.Lock()
 	eng := fpgaGlobalEngine
@@ -777,6 +874,7 @@ func SnapshotFPGATelemetry() FPGATelemetrySnapshot {
 		snap.InCooldown = eng.inCooldown()
 		if eng.arena != nil {
 			snap.Iface = "/dev/zte-fpga-crypto"
+			snap.RingActive = eng.arena.RingActive()
 			kTx, kRx := eng.arena.RefreshTelemetry()
 			if kTx > snap.TXFrames {
 				snap.TXFrames = kTx
@@ -784,8 +882,27 @@ func SnapshotFPGATelemetry() FPGATelemetrySnapshot {
 			if kRx > snap.RXFrames {
 				snap.RXFrames = kRx
 			}
+			if tRaw, v1Raw, v2Raw, vipHw, qHw, xok := eng.arena.ReadCachedXADC(); xok {
+				snap.TempC, snap.TempMaxC, snap.VCCIntMV, snap.VCCAuxMV, snap.VCCBramMV, snap.OTAlarm =
+					DecodeXADCTelemetry(tRaw, v1Raw, v2Raw)
+				if uint64(vipHw) > snap.VIPShortOps {
+					snap.VIPShortOps = uint64(vipHw)
+				}
+				if uint64(qHw) > snap.QUIC1RTTHWPkts {
+					snap.QUIC1RTTHWPkts = uint64(qHw)
+				}
+			}
 		} else if eng.tr != nil {
 			snap.Iface = eng.tr.Iface()
+			if (eng.cryptoCap & FPGACapXADC) != 0 && !eng.inCooldown() {
+				tRaw, e1 := eng.tr.CtrlRead(FPGARegXADCTemp)
+				v1Raw, e2 := eng.tr.CtrlRead(FPGARegXADCVolt1)
+				v2Raw, e3 := eng.tr.CtrlRead(FPGARegXADCVolt2)
+				if e1 == nil && e2 == nil && e3 == nil && (tRaw&0xfff) != 0 {
+					snap.TempC, snap.TempMaxC, snap.VCCIntMV, snap.VCCAuxMV, snap.VCCBramMV, snap.OTAlarm =
+						DecodeXADCTelemetry(tRaw, v1Raw, v2Raw)
+				}
+			}
 		}
 		snap.MagicVerHex = fmt.Sprintf("0x%08x", eng.magicVer)
 		snap.CryptoCapHex = fmt.Sprintf("0x%08x", eng.cryptoCap)
