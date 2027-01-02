@@ -1,101 +1,74 @@
-<h1 align="center">
-  <img src="Meta.png" alt="Meta Kennel" width="200">
-  <br>Meta Kernel<br>
-</h1>
+# Mihomo-ZTE — Triple-Engine Hardware-Accelerated Clash.Meta Core
 
-<h3 align="center">Another Mihomo Kernel.</h3>
-
-<p align="center">
-  <a href="https://goreportcard.com/report/github.com/MetaCubeX/mihomo">
-    <img src="https://goreportcard.com/badge/github.com/MetaCubeX/mihomo?style=flat-square">
-  </a>
-  <img src="https://img.shields.io/github/go-mod/go-version/MetaCubeX/mihomo/Alpha?style=flat-square">
-  <a href="https://github.com/MetaCubeX/mihomo/releases">
-    <img src="https://img.shields.io/github/release/MetaCubeX/mihomo/all.svg?style=flat-square">
-  </a>
-  <a href="https://github.com/MetaCubeX/mihomo">
-    <img src="https://img.shields.io/badge/release-Meta-00b4f0?style=flat-square">
-  </a>
+<p align="left">
+  <a href="README.md"><strong>English</strong></a> · <a href="README_zh-CN.md"><strong>简体中文</strong></a> · <a href="https://github.com/huah6571/zwrt-fpga-crypto-feed"><strong>⚡ ZWRT Artix-7 FPGA Feed & Firmware</strong></a>
 </p>
 
-## Features
+<p align="left">
+  <img src="https://img.shields.io/badge/Core-Mihomo%20Meta%20v1.19.34-00b4f0?style=flat-square" alt="Mihomo">
+  <img src="https://img.shields.io/badge/FPGA-Xilinx%20Artix--7%20XC7A100T%20(125MHz)-0084c7?style=flat-square" alt="FPGA">
+  <img src="https://img.shields.io/badge/SoC-ZTE%20ZX279132%20%2F%20ZX279133-10b981?style=flat-square" alt="SoC">
+  <img src="https://img.shields.io/badge/Offload-FPGA%20%2B%20BTTL%20SEC%20%2B%20NPU-6366f1?style=flat-square" alt="Offload">
+</p>
 
-- Local HTTP/HTTPS/SOCKS server with authentication support
-- VMess, VLESS, Shadowsocks, Trojan, Snell, TUIC, Hysteria protocol support
-- Built-in DNS server that aims to minimize DNS pollution attack impact, supports DoH/DoT upstream and fake IP.
-- Rules based off domains, GEOIP, IPCIDR or Process to forward packets to different nodes
-- Remote groups allow users to implement powerful rules. Supports automatic fallback, load balancing or auto select node
-  based off latency
-- Remote providers, allowing users to get node lists remotely instead of hard-coding in config
-- Netfilter TCP redirecting. Deploy Mihomo on your Internet gateway with `iptables`.
-- Comprehensive HTTP RESTful API controller
+`mihomo-zte` is a hardware-accelerated fork of [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) engineered specifically for **ZTE ZX279132 / ZX279133** ARM64 10G PON gateways running [ZWRT](https://github.com/fxfall/ZWRT) (such as **ZTE ZXHN G100, G7615 v1, G7615A, G301, HX5-FM1Pro, and CMDC HX5-FM1Pro**).
 
-## Dashboard
+It integrates the **`go-zx279133-sec`** Triple-Engine Hardware Acceleration SDK to offload Shadowsocks / VMess / Trojan / TLS 1.3 AEAD encryption & decryption and TUN packet forwarding across three onboard silicon blocks simultaneously:
 
-A web dashboard with first-class support for this project has been created; it can be checked out at [metacubexd](https://github.com/MetaCubeX/metacubexd).
+1. **Xilinx Artix-7 `XC7A100T` FPGA (`Mode B 0x88B5`, `/dev/zte-fpga-crypto`)**:
+   - 125 MHz hardware AEAD pipeline connected over the internal 2500BASE-X (`fpga0`) SerDes link.
+   - Zero-copy `1 MiB` cached `mmap` DMA Arena, 500 hardware BRAM key slots, 16-job asynchronous frame coalescing, and up to `64 KiB` multi-fragment continuation.
+   - Full hardware offload for **`ChaCha20-Poly1305`**, **`AES-128-GCM`**, and **`AES-256-GCM`**, with hitless software AEAD fallback during live FPGA bitstream hot-reloads.
+2. **ZTE BTTL SEC Crypto Engine (`/dev/zx279133-sec`)**:
+   - Dedicated multi-PD hardware queue pool (`PD1` / `PD2`), 1024 persistent hardware session slots, fragmentation-safe DMA arena sizing (`512 KiB` order-7 on 512 MB RAM routers, `2 MiB` on 1 GB RAM routers), kernel `kTLS TX/RX` offload, and dynamic **3:1 dual-engine load balancing** alongside the Artix-7 FPGA.
+3. **ZTE NPU Network Processor (`/dev/nnp`)**:
+   - Hardware L3/NAT flowtable synchronization, dynamic direct-flow offloading, and `utun` fast-path packet forwarding.
 
-## Configration example
+---
 
-Configuration example is located at [/docs/config.yaml](https://github.com/MetaCubeX/mihomo/blob/Alpha/docs/config.yaml).
+## Live Hardware Telemetry (`GET /zxsec`)
 
-## Docs
+`mihomo-zte` exposes a real-time hardware telemetry endpoint on the Clash REST controller (`http://127.0.0.1:9090/zxsec`), consumed directly by **`luci-app-openclash-fpga`** and **`luci-app-prism`**:
 
-Documentation can be found in [mihomo Docs](https://wiki.metacubex.one/).
-
-## For development
-
-Requirements:
-[Go 1.20 or newer](https://go.dev/dl/)
-
-Build mihomo:
-
-```shell
-git clone https://github.com/MetaCubeX/mihomo.git
-cd mihomo && go mod download
-go build
+```bash
+curl -s http://127.0.0.1:9090/zxsec | jq .
 ```
 
-Set go proxy if a connection to GitHub is not possible:
+Reports live active FPGA key slots (`active_slots / 500`), coalesced Mode B batches, per-cipher (`aes_gcm`, `chacha20_poly1305`) TX/RX hardware byte & packet buckets, BTTL SEC active sessions (`active_sessions / 1024`), kTLS upgrade counters, and NPU direct-offload LRU statistics.
 
-```shell
-go env -w GOPROXY=https://goproxy.io,direct
+---
+
+## Environment Variables & Tuning
+
+| Variable | Default | Description |
+|---|---|---|
+| `PRISM_FPGA_OFFLOAD` / `ZXSEC_FPGA_OFFLOAD` | `auto` | `auto`: ChaCha20-Poly1305 on FPGA + 3:1 SEC/FPGA load-sharing for AES-GCM; `1` / `force`: prefer FPGA for all AEAD; `0` / `off`: disable FPGA and use BTTL SEC only |
+| `ZXSEC_OFFLOAD` | `1` | Enable (`1`) or disable (`0`) `/dev/zx279133-sec` BTTL SEC hardware engine |
+| `ZXSEC_KTLS` | `1` | Enable (`1`) or disable (`0`) kernel TLS 1.3 `kTLS` socket offload |
+| `ZXSEC_ARENA_KIB` | Auto (`512` / `2048`) | Override per-queue DMA Arena size in KiB (`512` on 512 MB routers, `2048` on 1 GB G100) |
+
+> **Read-Only CLI Safety**: Invoking `mihomo -v`, `mihomo -t` (config test), or `mihomo -h` automatically skips opening `/dev/zx279133-sec` and `/dev/zte-fpga-crypto` so config validation never disturbs an active daemon's hardware queues or key slots.
+
+---
+
+## Cross-Compiling for ZWRT (`linux/arm64`)
+
+Requires **Go 1.26+**:
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+  go build -trimpath -tags "with_gvisor" \
+  -ldflags "-s -w -checklinkname=0 \
+    -X 'github.com/metacubex/mihomo/constant.Version=v1.19.34-zxsec-fpga' \
+    -X 'github.com/metacubex/mihomo/constant.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)'" \
+  -o mihomo .
 ```
 
-Build with gvisor tun stack:
+## Companion Repositories & Firmware
 
-```shell
-go build -tags with_gvisor
-```
-
-### IPTABLES configuration
-
-Work on Linux OS which supported `iptables`
-
-```yaml
-# Enable the TPROXY listener
-tproxy-port: 9898
-
-iptables:
-  enable: true # default is false
-  inbound-interface: eth0 # detect the inbound interface, default is 'lo'
-```
-
-## Debugging
-
-Check [wiki](https://wiki.metacubex.one/api/#debug) to get an instruction on using debug
-API.
-
-## Credits
-
-- [Dreamacro/clash](https://github.com/Dreamacro/clash)
-- [SagerNet/sing-box](https://github.com/SagerNet/sing-box)
-- [riobard/go-shadowsocks2](https://github.com/riobard/go-shadowsocks2)
-- [v2ray/v2ray-core](https://github.com/v2ray/v2ray-core)
-- [WireGuard/wireguard-go](https://github.com/WireGuard/wireguard-go)
-- [yaling888/clash-plus-pro](https://github.com/yaling888/clash)
+- **[`huah6571/zwrt-fpga-crypto-feed`](https://github.com/huah6571/zwrt-fpga-crypto-feed)** — Complete FPGA SystemVerilog RTL, `kmod-zte-fpga-accel` driver, `luci-app-openclash-fpga`, `luci-app-zte-fpga`, and **[6-Board Prebuilt ZWRT Firmware Releases](https://github.com/huah6571/zwrt-fpga-crypto-feed/releases/latest)**.
+- **[`huah6571/sing-box-zte`](https://github.com/huah6571/sing-box-zte)** — Companion Triple-Engine hardware-accelerated `sing-box` core.
 
 ## License
 
-This software is released under the GPL-3.0 license.
-
-**In addition, any downstream projects not affiliated with `MetaCubeX` shall not contain the word `mihomo` in their names.**
+Released under **GPL-3.0-or-later**, consistent with upstream [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo).
