@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 
@@ -56,7 +57,23 @@ type realZXSecBackend struct {
 	dev *zx279133sec.Device
 }
 
+func isReadOnlyMihomoCLI() bool {
+	if len(os.Args) < 2 || strings.HasSuffix(os.Args[0], ".test") {
+		return false
+	}
+	for _, a := range os.Args[1:] {
+		switch a {
+		case "-v", "-version", "--version", "-t", "-h", "--help":
+			return true
+		}
+	}
+	return false
+}
+
 func init() {
+	if isReadOnlyMihomoCLI() {
+		return
+	}
 	initZXSecWithOpener(openPlatformZXSecBackend)
 }
 

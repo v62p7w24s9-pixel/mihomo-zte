@@ -370,16 +370,18 @@ func finishAsyncRXSlot(s *fpgaAsyncRXSlot) ([]byte, error) {
 	fpga := s.fpga
 	var failedMask [fpgaAsyncMaxChunks]bool
 	if !s.useSW && s.hwCnt > 0 {
+		var reapErr error
 		if s.isAsync {
-			err := fpga.eng.arena.ReapDescsAsync(s.cookie, s.descs[:s.hwCnt])
+			reapErr = fpga.eng.arena.ReapDescsAsync(s.cookie, s.descs[:s.hwCnt])
 			fpga.eng.arenaBusy.Add(-1)
 			s.isAsync = false
-			if err != nil {
+			if reapErr != nil {
 				fpga.eng.recordWindowError()
-				return nil, err
 			}
 		}
-		fpga.eng.recordWindowSuccess(1, s.hwCnt, s.hwCnt)
+		if reapErr == nil {
+			fpga.eng.recordWindowSuccess(1, s.hwCnt, s.hwCnt)
+		}
 		anyFail := false
 		for k := 0; k < s.hwCnt; k++ {
 			if s.descs[k].Status != 0 {
@@ -389,8 +391,10 @@ func finishAsyncRXSlot(s *fpgaAsyncRXSlot) ([]byte, error) {
 				fpga.statsBucket().rx.recordHW(s.chunks[s.descIdx[k]].pLen)
 			}
 		}
-		if anyFail && !fpga.eng.recoverOnJobStatusFail(s.startGen, false) {
-			return nil, ErrAuthFailed
+		if anyFail && reapErr == nil {
+			if !fpga.eng.recoverOnJobStatusFail(s.startGen, false) {
+				fpga.eng.needReprobe.Store(true)
+			}
 		}
 	}
 

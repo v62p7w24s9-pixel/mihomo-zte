@@ -50,7 +50,14 @@ func detectDefaultArenaSize() uint32 {
 	if err != nil {
 		return DefaultArenaSize
 	}
-	return RecommendedArenaSize(parseMemTotalKiB(string(b)))
+	kb := parseMemTotalKiB(string(b))
+	// 512 MiB physical DRAM routers (ZX279132/279133) expose ~389 MiB Linux MemTotal
+	// after NPU/BTTL carveouts; use 512 KiB (order-7, 8x64 KiB slots) to avoid
+	// order-9 (2 MiB) buddy fragmentation warnings after long router uptime.
+	if kb > 0 && kb < 448*1024 {
+		return LowMemArenaSize
+	}
+	return RecommendedArenaSize(kb)
 }
 
 // DefaultDevice lazily opens the process-wide /dev/zx279133-sec arena pool.
@@ -63,7 +70,7 @@ func DefaultDevice() (*Device, error) {
 	}
 	defaultOnce.Do(func() {
 		arenaBytes := detectDefaultArenaSize()
-		dev0, err := OpenDevice(arenaBytes)
+		dev0, err := openDeviceFiltered(arenaBytes, false, nil)
 		if err != nil {
 			defaultErr = err
 			return
@@ -73,12 +80,8 @@ func DefaultDevice() (*Device, error) {
 		if dev0.info.QueueID != 0 {
 			seen := map[uint32]bool{dev0.info.QueueID: true}
 			for i := 1; i < 4; i++ {
-				extra, e := OpenDevice(arenaBytes)
-				if e != nil {
-					break
-				}
-				if seen[extra.info.QueueID] || extra.info.QueueID == 0 {
-					_ = extra.Close()
+				extra, e := openDeviceFiltered(arenaBytes, true, seen)
+				if e != nil || extra == nil {
 					break
 				}
 				seen[extra.info.QueueID] = true
@@ -114,6 +117,10 @@ func DefaultPoolQueueIDs() []uint32 {
 
 // OpenDevice opens an isolated /dev/zx279133-sec handle and mmaps its WC arena.
 func OpenDevice(arenaBytes uint32) (*Device, error) {
+	return openDeviceFiltered(arenaBytes, false, nil)
+}
+
+func openDeviceFiltered(arenaBytes uint32, dedicatedOnly bool, seen map[uint32]bool) (*Device, error) {
 	if DisabledByEnv() {
 		return nil, ErrUnavailable
 	}
@@ -122,12 +129,30 @@ func OpenDevice(arenaBytes uint32) (*Device, error) {
 		return nil, err
 	}
 
-	if arenaBytes > 0 {
-		areq := ArenaReq{Size: arenaBytes}
+	if dedicatedOnly {
+		var pre Info
 		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
-			iocInitArena, uintptr(unsafe.Pointer(&areq)))
-		runtime.KeepAlive(&areq)
-		if errno != 0 {
+			iocGetInfo, uintptr(unsafe.Pointer(&pre)))
+		runtime.KeepAlive(&pre)
+		if errno != 0 || pre.QueueID == 0 || (seen != nil && seen[pre.QueueID]) {
+			_ = syscall.Close(fd)
+			return nil, ErrUnavailable
+		}
+	}
+
+	if arenaBytes > 0 {
+		for trySz := arenaBytes; ; {
+			areq := ArenaReq{Size: trySz}
+			_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+				iocInitArena, uintptr(unsafe.Pointer(&areq)))
+			runtime.KeepAlive(&areq)
+			if errno == 0 {
+				break
+			}
+			if errno == syscall.ENOMEM && trySz >= 2*DefaultSlotSize {
+				trySz >>= 1
+				continue
+			}
 			_ = syscall.Close(fd)
 			return nil, errno
 		}

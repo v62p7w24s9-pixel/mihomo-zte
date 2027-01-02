@@ -406,6 +406,9 @@ func (d *fpgaArenaDevice) ReapDescsAsync(cookie uint32, descs []fpgaKernelJobDes
 	}
 	var ptr uint64
 	if len(descs) > 0 {
+		for i := range descs {
+			descs[i].Status = 0xff
+		}
 		ptr = uint64(uintptr(unsafe.Pointer(&descs[0])))
 	}
 	req := fpgaKernelAsyncReq{

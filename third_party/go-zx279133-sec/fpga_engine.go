@@ -1070,8 +1070,7 @@ func (a *fpgaAEAD) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, 
 				return ret, nil
 			}
 			if !a.eng.recoverOnJobStatusFail(startGen, false) {
-				clear(out)
-				return nil, ErrAuthFailed
+				a.eng.needReprobe.Store(true)
 			}
 		}
 		a.statsBucket().rx.recordSW(pLen, FallbackIOCTLErr)
@@ -1107,8 +1106,7 @@ func (a *fpgaAEAD) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, 
 				return ret, nil
 			}
 			if !a.eng.recoverOnJobStatusFail(startGen, false) {
-				clear(out)
-				return nil, ErrAuthFailed
+				a.eng.needReprobe.Store(true)
 			}
 		}
 		a.statsBucket().rx.recordSW(pLen, FallbackIOCTLErr)
@@ -1290,7 +1288,7 @@ func (a *fpgaAEAD) OpenArenaBatch(items []AEADBatchItem) error {
 		}
 	}
 	if hasFail && !a.eng.recoverOnJobStatusFail(startGen, false) {
-		return ErrAuthFailed
+		a.eng.needReprobe.Store(true)
 	}
 	for k, idx := range jobItemIdx {
 		if jobs[k].Status == 0 {
